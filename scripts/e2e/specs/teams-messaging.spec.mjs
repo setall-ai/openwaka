@@ -533,8 +533,8 @@ test("Teams: signed private chat and attachments, room mentions and follow-ups, 
 
     // A goal starts in a channel thread once its card there is approved, runs as a web goal and brings its result back there.
     const goalPath = "/emea/v3/conversations/room%3Bmessageid%3Dgoal/activities/goal";
-    const goalRows = () => t.query(`SELECT r.id, r.status, c.platform, c."channelId", c."threadRootId"
-      FROM reminder r JOIN chat c ON c.id = r."chatId" WHERE r."organizationId" = $1 AND r."capMicros" IS NOT NULL`, [team.id]);
+    const goalRows = () => t.query(`SELECT g.id, g.status, c.platform, c."channelId", c."threadRootId"
+      FROM goal g JOIN chat c ON c.id = g."chatId" WHERE g."organizationId" = $1`, [team.id]);
     const beforeGoal = posts.length;
     const goalRoom = { ...room, id: "room;messageid=goal" };
     t.assert.equal(await send("<at>Setall</at> " + goalRequest, { id: "goal", conversation: goalRoom, entities }), 200);

@@ -66,9 +66,9 @@ const copy: Record<Locale, Record<News, (goal: string) => string> & { waiting: (
 };
 
 /** The places where a goal that was started in Teams may write. Undefined while Teams is not connected. */
-async function goalPlaces({ board, owner: { organizationId, userId } }: WebGoal) {
+async function goalPlaces({ postTo, owner: { organizationId, userId } }: WebGoal) {
   const signal = AbortSignal.timeout(SEND_MS);
-  const settings = readTeamsSettings(), start = readTeamsDestination(board?.postTo ?? "")?.fields;
+  const settings = readTeamsSettings(), start = readTeamsDestination(postTo ?? "")?.fields;
   if (!settings || !start) return;
   const { teamsConnectionId: id, teamsTenantId: tenantId, teamsUserId } = start;
   const link = await db.query.teamsConnection.findFirst({ where: { id, organizationId, teamsTenantId: tenantId }, columns: { botId: true, serviceUrl: true } });

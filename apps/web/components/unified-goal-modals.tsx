@@ -2,7 +2,6 @@
 
 import * as React from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog";
 import {
   CheckCircle2,
@@ -166,7 +165,6 @@ export function GoalDetailModal({
   onOpenChat,
   onClose,
   onListChanged,
-  onReplaced,
   onToggleComplete,
   finalFocus,
 }: {
@@ -177,7 +175,6 @@ export function GoalDetailModal({
   onOpenChat?: (goalId: string, options?: { focusWaiting?: boolean }) => void;
   onClose: () => void;
   onListChanged: () => Promise<unknown>;
-  onReplaced: (newGoalId: string) => void;
   onToggleComplete: (goal: GoalDetail, complete: boolean) => Promise<void>;
   finalFocus?: React.RefObject<HTMLElement | null>;
 }) {
@@ -189,7 +186,6 @@ export function GoalDetailModal({
   const waitingText = useWaitingText();
   const fetchedTeamBalance = useTeamBalanceState();
   const resolvedTeamBalance = teamBalance ?? fetchedTeamBalance;
-  const router = useRouter();
   const isAdmin = isOrgAdminRole(role);
   const coexist = Boolean(sideChatGoalId);
 
@@ -198,12 +194,6 @@ export function GoalDetailModal({
     WATCH_GOAL,
   );
   const goal = data?.goal as GoalDetail | undefined;
-
-  // Handover-replaced old goals redirect straight to the replacement goal (PRD: Old links).
-  const replacedBy = goal?.replacedBy ?? null;
-  React.useEffect(() => {
-    if (replacedBy && replacedBy !== goalId) onReplaced(replacedBy);
-  }, [goalId, onReplaced, replacedBy]);
 
   const [subDialog, setSubDialog] = React.useState<"visibility" | "cap" | "handover" | "handover-people" | null>(null);
   const [busy, setBusy] = React.useState(false);
@@ -215,10 +205,7 @@ export function GoalDetailModal({
     let refused: string | null = null;
     for (const input of inputs) {
       const { status, body } = await changeOrgGoal(orgId, goalId, input);
-      if (status === 200) {
-        if (typeof body.goalId === "string") router.push(`/goals/${body.goalId}`);
-        continue;
-      }
+      if (status === 200) continue;
       refused = typeof body.error === "string" ? body.error : `HTTP ${status}`;
       break;
     }
@@ -612,7 +599,7 @@ export function GoalDetailModal({
                         <Icon className="size-4" strokeWidth={1.8} />
                       </span>
                       <div className="min-w-0 flex-1">
-                        <p className="text-sm font-medium break-words text-foreground">{t(WATCH_KEYS[watch.on], { name: watch.name })}</p>
+                        <p className="text-sm font-medium break-words text-foreground">{watch.reconnect ? t("goalsWatchReconnect", { list: t(WATCH_KEYS[watch.on], { name: watch.name }) }) : t(WATCH_KEYS[watch.on], { name: watch.name })}</p>
                         {goal.pausedFor === "access" ? (
                           <p className="text-2sm text-muted-foreground">{t("unifiedGoalsWaitAccessShort")}</p>
                         ) : null}

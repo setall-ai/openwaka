@@ -22,7 +22,6 @@ import { claimReview, claimReviewTarget, reviewedApproval } from "../lib/reviewe
 import { type Line } from "../lib/settings-approval-copy";
 import { isGoalWake } from "../lib/goal-auth";
 import { requireMember } from "../lib/tool-support";
-import { webGoalReportsPrivately } from "../lib/web-conversation";
 import { siteAccess } from "../lib/site-access";
 import { sandboxFilePath } from "../lib/whatsapp-files";
 import { shellQuote, workspaceDirectory } from "../lib/workspace";
@@ -247,15 +246,12 @@ async function querySite(database: Awaited<ReturnType<typeof siteData>>["databas
 async function goalReader({ session }: Pick<DynamicContext, "session">) {
   const { auth } = session;
   const current = auth.current;
-  if (!current || session.parent || !isGoalWake(current) || current.attributes.eventRunId ||
-      current.attributes.scheduledVisibility !== "personal") return null;
+  if (!current || session.parent || !isGoalWake(current) || current.attributes.eventRunId) return null;
   const { orgId } = current.attributes;
   if (typeof orgId !== "string" || !await sitesEnabledForOrg(orgId)) return null;
   const member = await requireMember(auth);
   if (!member.userId) return null;
-  if (current.authenticator === "waka-web") {
-    if (!await webGoalReportsPrivately(member, current.attributes)) return null;
-  } else {
+  if (current.authenticator !== "waka-web") {
     const room = await chatAudience(auth);
     if (!room.teamAllowed || room.audience !== "direct" || room.isGroupDm || room.personalAccountsOnly) return null;
   }
@@ -269,7 +265,7 @@ const goalSiteData = defineTool({
   async execute(raw, ctx) {
     const input = query.parse(raw);
     const actor = await goalReader(ctx).catch(safe);
-    if (!actor) throw new SiteError("Only a private goal can read Site data. Others can read a shared goal or its result.");
+    if (!actor) throw new SiteError("Only a goal of the Site creator or a team admin, in web chat or a direct message, can read Site data.");
     const { database } = await siteData(actor, input.docId).catch(safe);
     return querySite(database, input.statement);
   },

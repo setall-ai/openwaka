@@ -38,8 +38,6 @@ export type GoalSummary = {
   pausedFor: "owner" | "credits" | "access" | null;
   /** True when the goal's own credit cap has been reached (distinguishes own-cap pause from team-credits pause). */
   capped?: true;
-  /** Only when the reader may open the successor of a handed-over goal. */
-  replacedBy?: string;
   progress: string | null;
   nextCheckAt: string | null;
   /** When a done or stopped goal ended. */
@@ -62,7 +60,8 @@ export const waitsLong = ({ state, waitingSince }: Pick<GoalSummary, "state" | "
   state === "waiting" && !!waitingSince && now - Date.parse(waitingSince) > DAY;
 
 /** What continues the goal before its next check: a reply in one email or Slack thread, a new Slack message, or another event from `name`. */
-export type GoalWatch = { on: "email" | "reply" | "message" | "event"; name: string };
+/** `reconnect`: it used an account of the former owner, so it gets nothing until the new one sets it up again. */
+export type GoalWatch = { on: "email" | "reply" | "message" | "event"; name: string; reconnect?: true };
 
 export type GoalDetail = GoalSummary & {
   /** For a web goal. The owner's is a short ID, everyone else's the full address. */
@@ -73,8 +72,6 @@ export type GoalDetail = GoalSummary & {
   log?: { at: string; text: string }[];
   result: string | null;
   watches?: GoalWatch[];
-  /** The goal this one was taken over from. Only for someone who can open that conversation now. */
-  earlier?: string;
   /** Who the owner offered the goal to. Only those two get it. */
   offer?: { name: string };
   /** For a goal in Slack: its thread, or Waka in Slack when the thread's link is unavailable. Null without Slack. */

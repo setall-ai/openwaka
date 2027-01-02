@@ -87,7 +87,6 @@ export function GoalSideChat({
   onOpenGoalModal,
   onClose,
   onGoalUpdated,
-  onReplaced,
 }: {
   /** `null` when creating a new goal (`?chat=new`), or the existing goal ID (`?chat={goalId}`). */
   goalId: string | null;
@@ -101,7 +100,6 @@ export function GoalSideChat({
   onOpenGoalModal: (goalId: string) => void;
   onClose: () => void;
   onGoalUpdated: () => Promise<unknown>;
-  onReplaced: (newGoalId: string) => void;
 }) {
   const { t, locale } = useLocale();
   const { orgId } = useWorkbenchOrg();
@@ -146,11 +144,6 @@ export function GoalSideChat({
   );
   const goal = (fetchGoalId ? data?.goal : undefined) as GoalDetail | undefined;
 
-  const replacedBy = goal?.replacedBy && goalId && goal.replacedBy !== goalId ? goal.replacedBy : null;
-  React.useEffect(() => {
-    if (replacedBy) onReplaced(replacedBy);
-  }, [onReplaced, replacedBy]);
-
   const notFound = Boolean(fetchGoalId) && !isNewMode && !isPromoted && error instanceof LoadError && error.status === 404;
 
   if (notFound) {
@@ -175,7 +168,7 @@ export function GoalSideChat({
   }
 
   // Only show loading/error fallback when opening an existing goal directly (never during new-goal creation or promotion).
-  if (!isNewMode && !isPromoted && (!goal || replacedBy)) {
+  if (!isNewMode && !isPromoted && !goal) {
     if (error) {
       return (
         <SideChatShell
@@ -609,7 +602,7 @@ function GoalSideChatPane({ chat }: { chat: ChatParts }) {
       {goal?.credits ? (
         <GoalCapDialog
           open={acceptCapOpen}
-          credits={{ used: 0, cap: goal.credits.cap }}
+          credits={goal.credits}
           busy={busy}
           onClose={() => setAcceptCapOpen(false)}
           onSave={(capCredits) => change({ action: "accept", capCredits })}

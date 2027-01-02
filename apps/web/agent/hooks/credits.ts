@@ -13,7 +13,7 @@ import { admitContinued, settleContinued } from "../lib/continue-stopped-request
 import { memberScope, record, requireMember } from "../lib/tool-support";
 import { goalMayRun, pauseGoalWithNotice, settleGoalStart } from "../lib/goals";
 import { finishScheduledRun } from "../lib/scheduled-result";
-import { goalReplyAuth, isGoalWake } from "../lib/goal-auth";
+import { isGoalWake } from "../lib/goal-auth";
 import { creditBlocked } from "../lib/product-events";
 import { calledOff, forgetAnswered, rememberStoppedRequest, supersedeStopped } from "../lib/stopped-requests";
 import { turnDimensions } from "../lib/turn-events";
@@ -131,7 +131,7 @@ export default defineHook({
       }
     },
     async "model.requested"({ data }, ctx) {
-      const auth = goalReplyAuth(ctx.session.auth, ctx.view, data.owner && "turnId" in data.owner ? data.owner.turnId : undefined);
+      const { auth } = ctx.session;
       const continuing = !!(isGoalWake(auth.current) && ctx.view && data.owner && "turnId" in data.owner &&
         runs(ctx.view, { turnId: data.owner.turnId }).some(run => run.outcome === "completed"));
       if (!await goalMayRun(auth, continuing)) {

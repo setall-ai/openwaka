@@ -2,11 +2,10 @@ import { db, conversationFilePrefix, fileScopePrefix, mayTakeOver, ObjectTooLarg
 import { and, eq, gt, isNotNull, isNull, or, sql } from "drizzle-orm";
 
 import { authBaseURL } from "../auth/origin";
-import { chatFileLink, chatMediaType } from "@waka/protocol/chat-media";
+import { chatMediaType } from "@waka/protocol/chat-media";
 import { CHAT_UPLOAD_MAX_BYTES } from "@waka/protocol/chat-upload-limits";
-import { webReplyPrefix } from "@waka/protocol/web-chat";
 import { workspaceBlobStore } from "./blob-runtime";
-import { chatUploadUrl } from "./chat-upload";
+import { chatUploadKey, chatUploadUrl } from "./chat-upload";
 
 export function chatFileKey(orgId: string, userId: string, hash: string, filename: string) {
   return fileScopePrefix({ kind: "user", organizationId: orgId, userId }) + `workspace/outputs/shared/${hash}/${filename}`;
@@ -32,64 +31,66 @@ export async function shareConversationFile(orgId: string, chatId: string, file:
   return { filename, url: url.href };
 }
 
-/** Copies a file from its owner's folder to where the people of the goal open it. A Doc's PDF opens for the Doc's readers instead. */
-export async function copyToConversation(orgId: string, userId: string, chatId: string, url: string) {
-  const file = chatFileLink(url, authBaseURL()), hash = new URL(url).pathname.split("/").at(-2)!;
-  if (!file) return;
-  const { status } = await workspaceBlobStore().objects().copy(chatFileKey(orgId, userId, hash, file.filename),
-    conversationFilePrefix(orgId, chatId) + hash + "/" + file.filename);
-  if (status !== "copied") throw new Error("The file is " + status);
-}
-
-/** Whoever reads the conversation opens its files: the owner, the people they added, the team while the goal is open to it, and an admin who may take it over. */
+/** Whoever reads the conversation of a goal opens every file in it: the owner, the people they added, the team while the goal is open to it, and an admin who may take it over. */
 async function conversationReader(orgId: string, userId: string, chatId: string) {
-  const { chat, chatParticipant: grant, member, reminder } = tables;
-  const [reader] = await db.select({ threadId: chat.channelId, ownerId: reminder.createdByUserId, ownerMemberId: chat.threadRootId, since: grant.createdAt }).from(chat)
-    .innerJoin(reminder, and(eq(reminder.chatId, chat.id), isNotNull(reminder.capMicros), eq(reminder.organizationId, orgId)))
+  const { chat, chatParticipant: grant, goal, member } = tables;
+  const [reader] = await db.select({ threadId: chat.channelId, ownerId: goal.ownerUserId }).from(chat)
+    .innerJoin(goal, eq(goal.chatId, chat.id))
     .innerJoin(member, and(eq(member.organizationId, orgId), eq(member.userId, userId)))
     .leftJoin(grant, and(eq(grant.chatId, chat.id), eq(grant.memberId, member.id)))
     .where(and(eq(chat.organizationId, orgId), eq(chat.platform, "web"), eq(chat.id, chatId),
-      or(and(eq(chat.threadRootId, member.id), eq(reminder.createdByUserId, userId)), isNotNull(grant.memberId), eq(reminder.visibility, "org"), mayTakeOver({ organizationId: orgId, userId }))));
+      or(and(eq(chat.threadRootId, member.id), eq(goal.ownerUserId, userId)), isNotNull(grant.memberId), eq(goal.visibility, "org"), mayTakeOver({ organizationId: orgId, userId }))));
   return reader;
 }
 
-/**
- * The key of a file in a shared goal. One from before the goal was shared is still in the owner's folder only, so the
- * conversation must show it. A colleague can make Waka repeat any link, so for them a reply counts only when its turn began
- * before they joined. For someone who only reads along it counts when it answers the owner, and a check's reply, which answers
- * no message, only from before any colleague wrote, because their words can be in it.
- */
+/** What Waka wrote in a conversation that still shows, as the stored JSON. */
+const replies = (threadId: string) => {
+  const { chatStateLists: lists } = tables;
+  return and(eq(lists.keyPrefix, "web"), eq(lists.listKey, "msg-history:" + threadId),
+    or(isNull(lists.expiresAt), gt(lists.expiresAt, new Date())), sql`${lists.value}::jsonb #>> '{author,isMe}' = 'true'`);
+};
+const uploadsIn = (threadId: string) => sql`FROM chat_state_cache WHERE key_prefix = 'web' AND cache_key LIKE 'uploads:%'
+  AND right(cache_key, ${threadId.length + 1}) = ${":" + threadId} AND (expires_at IS NULL OR expires_at > now())`;
+
+/** The key of a file that Waka sent in a goal. One it sent while nobody else was in the goal is in the owner's folder, and its link in the conversation is enough to open it. */
 export async function conversationFileKey(orgId: string, userId: string, chatId: string, hash: string, filename: string) {
   const reader = await conversationReader(orgId, userId, chatId);
   if (!reader) return null;
   const key = conversationFilePrefix(orgId, chatId) + hash + "/" + filename;
   if (await workspaceBlobStore().objects().head(key)) return key;
-  const { since, ownerId, ownerMemberId } = reader;
-  if (!ownerId) return null;
-  const { chatStateLists: lists } = tables;
-  const rows = await db.select({ value: lists.value }).from(lists).where(and(eq(lists.keyPrefix, "web"),
-    eq(lists.listKey, "msg-history:" + reader.threadId), or(isNull(lists.expiresAt), gt(lists.expiresAt, new Date()))));
-  const messages = rows.map(({ value }) => ({ value, ...JSON.parse(value) as { id: string; author: { isMe: boolean; userId: string }; metadata: { dateSent: string } } }));
-  const answered = (reply: typeof messages[number]) => messages.filter(asked => !asked.author.isMe && reply.id.startsWith(webReplyPrefix(asked.id)));
-  const sent = ({ metadata }: typeof messages[number]) => new Date(metadata.dateSent).getTime();
-  const colleagues = messages.filter(({ author }) => !author.isMe && author.userId !== ownerMemberId);
-  const before = since?.getTime() ?? Math.min(...colleagues.map(sent));
-  const early = (message: typeof messages[number]) => sent(message) < before;
-  const link = chatFileUrl(orgId, hash, filename).pathname + '"';
-  return messages.some(message => message.author.isMe && message.value.includes(link) && (since
-    ? early(message) || answered(message).some(early)
-    : ownerId === userId || early(message) || answered(message).some(({ author }) => author.userId === ownerMemberId)))
-    ? chatFileKey(orgId, ownerId, hash, filename) : null;
+  const linked = reader.ownerId && await db.$count(tables.chatStateLists,
+    and(replies(reader.threadId), sql`strpos(${tables.chatStateLists.value}, ${chatFileUrl(orgId, hash, filename).pathname}) > 0`));
+  return linked ? chatFileKey(orgId, reader.ownerId!, hash, filename) : null;
 }
 
-/** Whose folder has a file that a person attached in this goal before it was shared. The server records every attachment. */
-export async function conversationUploadOwner(orgId: string, userId: string, chatId: string, hash: string, filename: string) {
+/** The key of a file that the owner attached in a goal while nobody else was in it. The server records every attachment. `own`: it is the reader's own workspace file. */
+export async function conversationUploadKey(orgId: string, userId: string, chatId: string, hash: string, filename: string) {
   const reader = await conversationReader(orgId, userId, chatId);
   if (!reader) return null;
-  const shown = await db.execute(sql`SELECT 1 FROM chat_state_cache WHERE key_prefix = 'web' AND cache_key LIKE 'uploads:%'
-    AND right(cache_key, ${reader.threadId.length + 1}) = ${":" + reader.threadId} AND (expires_at IS NULL OR expires_at > now())
+  const key = conversationFilePrefix(orgId, chatId) + hash + "/" + filename;
+  if (await workspaceBlobStore().objects().head(key)) return { key, own: false };
+  const shown = await db.execute(sql`SELECT 1 ${uploadsIn(reader.threadId)}
     AND value::jsonb @> ${JSON.stringify([{ url: chatUploadUrl(orgId, hash, filename) }])}::jsonb`, "objects");
-  return shown.length ? reader.ownerId : null;
+  return shown.length && reader.ownerId ? { key: chatUploadKey(orgId, reader.ownerId, hash, filename), own: reader.ownerId === userId } : null;
+}
+
+/** Before a goal changes its owner: copy what its conversation shows out of the old owner's folder, where the new one cannot read. */
+export async function keepConversationFiles(orgId: string, ownerId: string, chatId: string, threadId: string) {
+  const [sent, attached] = await Promise.all([
+    db.select({ value: tables.chatStateLists.value }).from(tables.chatStateLists).where(replies(threadId)),
+    db.execute<{ value: string }>(sql`SELECT value ${uploadsIn(threadId)}`, "objects"),
+  ]);
+  const links = new Map([...sent, ...attached].flatMap(({ value }) =>
+    [...value.matchAll(/\/api\/orgs\/([^/"?#]+)\/(files|uploads)\/([a-f0-9]{64}|[a-f0-9]{24})\/([^/?#"\\)\s]+)/g)].map(link => [link[0], link] as const)));
+  for (const [, org, kind, hash, name] of links.values()) {
+    if (decodeURIComponent(org!) !== orgId) continue;
+    const filename = decodeURIComponent(name!);
+    const from = (kind === "files" ? chatFileKey : chatUploadKey)(orgId, ownerId, hash!, filename);
+    if (!from) continue;
+    const { status } = await workspaceBlobStore().objects().copy(from,
+      conversationFilePrefix(orgId, chatId) + hash + "/" + filename);
+    if (status !== "copied") console.warn("A file of a goal could not move to its new owner", { status });
+  }
 }
 
 /**

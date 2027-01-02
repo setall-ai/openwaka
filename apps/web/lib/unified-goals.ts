@@ -411,10 +411,7 @@ function isDisconnectedEventSource(event: EventItem): boolean {
   return problem === "eventAppDisconnected" || problem === "eventAppAccess";
 }
 
-function mapGoal(goal: GoalSummary, teamBalance: TeamBalanceState = "available"): UnifiedGoalItem | null {
-  // Handover-replaced old goals do not appear separately; their history lives in the replacement goal.
-  if (goal.replacedBy) return null;
-
+function mapGoal(goal: GoalSummary, teamBalance: TeamBalanceState = "available"): UnifiedGoalItem {
   const isTakeOverLeft = goal.takeOver === "left";
   const isTakeOverReturned = goal.takeOver === "returned";
   const mine = goal.mine || isTakeOverLeft || isTakeOverReturned;
@@ -631,8 +628,7 @@ export function buildUnifiedGoals(input: {
   for (const goal of input.goals) {
     if (seenGoals.has(goal.id)) continue;
     seenGoals.add(goal.id);
-    const mapped = mapGoal(goal, balance);
-    if (mapped) all.push(mapped);
+    all.push(mapGoal(goal, balance));
   }
   for (const reminder of input.reminders) {
     all.push(mapReminder(reminder, now));
@@ -927,22 +923,17 @@ export function resolveNewGoalLegacyRedirect(
 /**
  * Resolve where a legacy `/goals/{id}` URL redirects when `unified-goals` is enabled, preserving existing query
  * parameters (e.g. `?org=`, attribution/locale params) and hash:
- * - Handover-replaced goal -> replacement `/goals/{replacedBy}`
  * - Web-initiated goal -> `/goals?goal={id}&chat={id}` (plus `&focus=waiting` when waiting)
  * - Slack goal with a direct Slack link -> `/goals?goal={id}` (modal shows "Discuss in Slack" / "Open in Slack")
  * - Non-web goal without a direct external link (e.g. Teams, or Slack without permalink) -> `null` (stay on `/goals/{id}` so no existing capability becomes a dead end)
  */
 export function resolveGoalLegacyRedirect(
-  goal: Pick<GoalDetail, "id" | "app" | "source" | "state" | "replacedBy" | "slackUrl">,
+  goal: Pick<GoalDetail, "id" | "app" | "source" | "state" | "slackUrl">,
   search?: string | URLSearchParams | null,
   hash = "",
 ): string | null {
   const params = new URLSearchParams(search ? (typeof search === "string" ? search : search.toString()) : "");
   const suffix = hash && !hash.startsWith("#") ? `#${hash}` : hash;
-  if (goal.replacedBy && goal.replacedBy !== goal.id) {
-    const query = params.toString();
-    return `/goals/${encodeURIComponent(goal.replacedBy)}${query ? `?${query}` : ""}${suffix}`;
-  }
   if (isWebOriginatedGoal(goal)) {
     params.set("goal", goal.id);
     params.set("chat", goal.id);

@@ -221,12 +221,12 @@ export async function unfinishedRunLink(segmentId: string, way?: ReplyWay): Prom
       where: { id: segmentId, role: "assistant" }, columns: { organizationId: true },
       with: { turn: { columns: { parts: true }, with: {
         createdBy: { columns: { locale: true } },
-        occurrence: { columns: { id: true, reminderId: true }, with: { reminder: { columns: { capMicros: true, visibility: true } } } },
+        occurrence: { columns: { id: true, reminderId: true }, with: { reminder: { columns: { goalId: true, visibility: true } } } },
       } } },
     });
     const outcome = run && scheduledTriggerOf(readParts(run.turn.parts))?.taskOutcome;
     const occurrence = run?.turn.occurrence;
-    if (!occurrence || occurrence.reminder.capMicros != null) return null;
+    if (!occurrence || occurrence.reminder.goalId) return null;
     const { organizationId } = run;
     const copy = failureCopy[emailLocale(run.turn.createdBy?.locale)];
     if (outcome !== "partial" && outcome !== "blocked") return null;
@@ -249,13 +249,13 @@ const openRun = (id: string) => db.query.message.findFirst({
   columns: { error: true, organizationId: true },
   with: { chat: { columns: { platform: true } }, turn: { columns: { parts: true }, with: {
     createdBy: { columns: { locale: true } },
-    occurrence: { columns: { id: true, reminderId: true }, with: { reminder: { columns: { capMicros: true, visibility: true } } } },
+    occurrence: { columns: { id: true, reminderId: true }, with: { reminder: { columns: { goalId: true, visibility: true } } } },
   } } },
 });
 
 /** The result a person can send again. Goals and event runs have no run page to send it from. */
 function resultParts(run: Awaited<ReturnType<typeof openRun>>, text?: string): MessagePart[] {
-  return text && run && !run.error && run.turn.occurrence && run.turn.occurrence.reminder.capMicros == null
+  return text && run && !run.error && run.turn.occurrence && !run.turn.occurrence.reminder.goalId
     ? [{ type: "data-refused-result", data: { text } }] : [];
 }
 
@@ -282,8 +282,8 @@ export async function failScheduledRun(
   const trigger = scheduledTriggerOf(readParts(run.turn.parts));
   if (!trigger || trigger.executionMode === "memory" || !run.turn.createdBy) return;
   // A goal keeps waking up. Report a failure that repeats once, until a wake succeeds or fails for another reason.
-  if (run.turn.occurrence?.reminder.capMicros != null &&
-      (await goalFailures(run.turn.occurrence.reminderId, id))[0] === reason) return;
+  const goalId = run.turn.occurrence?.reminder.goalId;
+  if (goalId && (await goalFailures(goalId, id))[0] === reason) return;
   const locale = emailLocale(run.turn.createdBy.locale);
   const copy = failureCopy[locale];
   const admins = async (named: boolean) => reason !== "credits_exhausted" ? ""
@@ -299,7 +299,7 @@ export async function failScheduledRun(
   const stopped = !undelivered(reason) && await keepStoppedRun(id, reason);
   // Without credits a new message cannot run either.
   const resumable = stopped && reason !== "credits_exhausted" && reason !== "low_balance_busy";
-  const link = occurrence && occurrence.reminder.capMicros == null
+  const link = occurrence && !goalId
     ? { organizationId: run.organizationId, label: copy.viewRun, path: runPath(occurrence.reminderId, occurrence.id), ...(resumable && { hint: resumeHint(copy, occurrence.reminder.visibility === "org", way) }) } : null;
   const message = format(title, await admins(true));
   const linked = (text: string) => text + (link ? linkLine(link, true) : "");

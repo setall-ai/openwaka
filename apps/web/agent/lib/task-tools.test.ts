@@ -133,7 +133,8 @@ test("private web chat manages a Slack goal without disclosing it to other chann
       { ...base, id: charge, turnId: charge, role: "user" },
       { ...base, id: randomUUID(), turnId: charge, role: "assistant", status: "done", costMicrosUsd: 5000 },
     ]);
-    await db.insert(tables.reminderOccurrence).values({ reminderId: row.id, scheduledAt: new Date(), messageId: turn });
+    const task = await db.query.reminder.findFirst({ where: { goalId: row.id } });
+    await db.insert(tables.reminderOccurrence).values({ reminderId: task!.id, scheduledAt: new Date(), messageId: turn });
     const result = await web.execute({ action: "resume", key });
     assert.match(result.error, /credit cap/);
     assert.ok(result.path.includes("/goals/" + row.id));

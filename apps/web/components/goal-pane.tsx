@@ -380,7 +380,7 @@ export function GoalPane({ chat = null }: { chat?: ChatParts | null }) {
           }} />
           <GoalShareDialog open={dialog === "share"} ended={ended} onClose={() => setDialog(null)} onShare={() => { setDialog(null); void act({ action: "visibility", visibility: "org" }); }} />
           {goal.credits ? <GoalCapDialog open={dialog === "cap"} credits={goal.credits} busy={busy} onClose={() => setDialog(null)} onSave={raise} /> : null}
-          {goal.credits ? <GoalCapDialog open={dialog === "accept"} credits={{ used: 0, cap: goal.credits.cap }} busy={busy} onClose={() => setDialog(null)} onSave={(capCredits) => change({ action: "accept", capCredits })} /> : null}
+          {goal.credits ? <GoalCapDialog open={dialog === "accept"} credits={goal.credits} busy={busy} onClose={() => setDialog(null)} onSave={(capCredits) => change({ action: "accept", capCredits })} /> : null}
         </>
       ) : null}
     </Glide>

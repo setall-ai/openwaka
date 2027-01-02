@@ -423,20 +423,6 @@ describe("buildUnifiedGoals", () => {
     assert.equal(byId.get("e_disconnected")?.waiting?.tone, "danger");
   });
 
-  it("hides handover-replaced old goals from the list", () => {
-    const result = buildUnifiedGoals({
-      goals: [
-        makeGoal({ id: "g_old", state: "stopped", replacedBy: "g_new" }),
-        makeGoal({ id: "g_new", state: "active" }),
-      ],
-      reminders: [],
-      events: [],
-    });
-
-    assert.deepEqual(result.mine.active.map((i) => i.id), ["g_new"]);
-    assert.equal(result.mine.completed.length, 0);
-  });
-
   it("sorts active items with longest-waiting first and remaining newest-created first (L4)", () => {
     const result = buildUnifiedGoals({
       goals: [
@@ -1211,16 +1197,6 @@ describe("isWebOriginatedGoal and resolveGoalLegacyRedirect", () => {
         "org=org_1",
       ),
       null,
-    );
-
-    // Handover-replaced goal -> replacement goal preserving query params and hash
-    assert.equal(
-      resolveGoalLegacyRedirect(
-        { id: "g_old", app: "web", state: "stopped", replacedBy: "g_new" },
-        "org=org_1&from=email",
-        "#anchor",
-      ),
-      "/goals/g_new?org=org_1&from=email#anchor",
     );
   });
 });

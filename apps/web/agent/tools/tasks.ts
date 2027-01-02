@@ -5,9 +5,9 @@ import { z } from "zod";
 
 import { changeGoalForMember, listGoalsForMember } from "../../lib/api/goals-api";
 import { buildUnifiedGoals } from "../../lib/unified-goals";
-import { sharedTeamsChat } from "../lib/chat-audience";
+import { sharedTeamsChat, goalRoom } from "../lib/chat-audience";
 import { goalWatches } from "../lib/goal-events";
-import { goalActor, goalRoom, goalUrl, goalView } from "../lib/goals";
+import { goalActor, goalUrl, goalView } from "../lib/goals";
 import { requireSlackWatchAccess } from "../lib/slack-goal-access";
 import { unifiedTurn } from "../lib/task-rollout";
 import type { MemberAuth } from "../lib/tool-support";
@@ -40,7 +40,7 @@ async function chatGoals(auth: MemberAuth, offerGoals: boolean, id?: string) {
     if (!place) return [];
     const room = goalRoom(place.postTo);
     if (member.sharedRoom && place.app === "web" && !room) return [];
-    const rows = room ? (await listOwnGoals(place)).filter(row => goalRoom(row.board?.postTo) === room) : await listGoals(place);
+    const rows = room ? (await listOwnGoals(place)).filter(row => goalRoom(row.postTo) === room) : await listGoals(place);
     allowed = new Set(rows.map(row => row.id));
   }
   if (allowed && (id ? !allowed.has(id) : !allowed.size)) return [];
@@ -169,7 +169,7 @@ export default defineDynamic(async ctx => {
           if (!actor) throw new Error("Goal unavailable.");
           const [visible] = await visibleGoals({ ...actor, memberId: actor.id }, id);
           if (!visible) throw new Error("Goal unavailable.");
-          return { item, detail: await goalView(visible.row), ...(visible.row.createdByUserId === actor.userId && { watches: await goalWatches(actor.organizationId, id) }) };
+          return { item, detail: await goalView(visible.row), ...(visible.row.ownerUserId === actor.userId && { watches: await goalWatches(actor.organizationId, id) }) };
         }
         return { item };
       }

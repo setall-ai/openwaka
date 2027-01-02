@@ -394,8 +394,8 @@ async function goalReaders(auth: MemberAuth) {
 async function newDocVisibility({ docId, visibility }: PublishArgs, auth: MemberAuth) {
   const { webThreadId, webAudience } = auth.current?.attributes ?? {};
   if (docId !== undefined || visibility || webAudience || !parseWebThreadId(webThreadId)?.conversation) return visibility;
-  const goal = await db.query.reminder.findFirst({
-    where: { chat: { platform: "web", channelId: String(webThreadId) }, capMicros: { isNotNull: true } }, columns: { visibility: true },
+  const goal = await db.query.goal.findFirst({
+    where: { chat: { platform: "web", channelId: String(webThreadId) } }, columns: { visibility: true },
   });
   return goal?.visibility === "personal" ? "private" : undefined;
 }

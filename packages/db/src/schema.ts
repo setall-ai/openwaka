@@ -543,22 +543,83 @@ export const organization = pgTable("organization", {
   check("organization_auto_top_up_check", sql`((("autoTopUpAmountMicros" IS NULL) AND ("autoTopUpThresholdMicros" IS NULL) AND ("autoTopUpMonthlyLimitMicros" IS NULL)) OR (("autoTopUpAmountMicros" IS NOT NULL) AND ("autoTopUpThresholdMicros" IS NOT NULL) AND ("autoTopUpMonthlyLimitMicros" IS NOT NULL) AND ("autoTopUpAmountMicros" > 0) AND ("autoTopUpThresholdMicros" >= 0) AND ("autoTopUpMonthlyLimitMicros" > 0)))`),
 ]);
 
+/**
+ * What a member asked Waka to reach, in one conversation. Its work is in its tasks: reminder rows with this goalId, as many
+ * as it needs. Written only by packages/db/src/goals.ts. The next check is the earliest one of its tasks and is not stored.
+ * The row goes with the team or the conversation.
+ */
+export const goal = pgTable("goal", {
+  id: text().primaryKey().$defaultFn(cuid),
+  // Repeats the chat's team, so the foreign keys keep the goal, its conversation and its tasks in one team.
+  organizationId: text().notNull().references(() => organization.id, { onUpdate: "cascade", onDelete: "cascade" }),
+  chatId: text().notNull(),
+  /** The owner can change. Empty once their account is deleted. */
+  ownerUserId: text().references(() => user.id, { onUpdate: "cascade", onDelete: "set null" }),
+  title: text().notNull(),
+  /** What the goal has to reach. Each task says itself what to do. */
+  instruction: text().notNull(),
+  visibility: text({ enum: ["personal", "org"] }).notNull(),
+  /** Covers what goalSpends in goals.ts sums over all tasks, in marked-up micro-USD. */
+  capMicros: bigint({ mode: "bigint" }).notNull(),
+  // No task of a goal that is not active runs. The tasks keep their own switch, so nobody has to restore it.
+  status: text({ enum: ["active", "paused", "completed", "stopped"] }).default("active").notNull(),
+  pausedFor: text({ enum: ["owner", "credits", "access"] }),
+  /** The steps the owner approved, which a send is checked against. The model rewrites `board.plan`, never these. */
+  approvedSteps: text().array().default(sql`'{}'::text[]`).notNull(),
+  /** Charge anchors of the work that began with the approval: that turn, its subagents, and the turn that goes on after credits return. */
+  startTurns: text().array().default(sql`'{}'::text[]`).notNull(),
+  /** Charges of jobs that were submitted before the approval and settle after it. The cap does not cover them. */
+  startEarlier: text().array().default(sql`'{}'::text[]`).notNull(),
+  /** The Teams place that gets the results, as teamsDestination writes it. */
+  postTo: text(),
+  /** Model-authored progress for people to read. Never used for authorization or filtered in SQL. */
+  board: jsonb().$type<GoalBoard>().notNull(),
+  createdAt: timestamp({ precision: 3 }).default(sql`CURRENT_TIMESTAMP`).notNull(),
+  updatedAt: timestamp({ precision: 3 }).notNull().$onUpdate(() => new Date()),
+}, (table) => [
+  foreignKey({
+    columns: [table.chatId, table.organizationId],
+    foreignColumns: [chat.id, chat.organizationId],
+    name: "goal_chat_fkey",
+  }).onUpdate("cascade").onDelete("cascade"),
+  uniqueIndex("goal_org_id_key").on(table.organizationId, table.id),
+  uniqueIndex("goal_unfinished_key").on(table.chatId).where(sql`${table.status} IN ('active', 'paused')`),
+  index("goal_chatId_idx").on(table.chatId),
+  check("goal_cap_check", sql`${table.capMicros} > 0`),
+  check("goal_visibility_check", sql`${table.visibility} IN ('personal', 'org')`),
+  check("goal_status_check", sql`${table.status} IN ('active', 'paused', 'completed', 'stopped')`),
+  check("goal_paused_check", sql`(${table.status} = 'paused') = (${table.pausedFor} IS NOT NULL) AND
+    (${table.pausedFor} IS NULL OR ${table.pausedFor} IN ('owner', 'credits', 'access'))`),
+]);
+
+export type GoalBoard = {
+  plan: { step: string; done: boolean }[];
+  progress?: string;
+  waitingFor?: string;
+  /** The first line of an approval card that is open in the conversation. */
+  approval?: string;
+  waitingSince?: string;
+  /** The latest 50 distinct consecutive updates and the result. */
+  log: { at: string; text: string }[];
+  result?: string;
+  /** The goal changed its owner, and no run has told the new AI session what the log says yet. */
+  newSession?: boolean;
+};
+
 export const reminder = pgTable("reminder", {
-  // A non-null cap identifies a goal. It covers what goalSpends in goals.ts sums, in marked-up micro-USD.
-  // DM goals are personal, channel goals are org-visible. Both run as the creator in conversation mode.
+  /**
+   * The goal this task belongs to. Its conversation, owner, visibility and credits are the goal's, so the columns for them
+   * stay empty here. `executionMode` is then `goal`, which keeps these rows out of everything that lists or runs the tasks
+   * people schedule themselves.
+   * Status of such a task: paused only when the owner turned it off, completed once a one-off ran, cancelled when removed.
+   */
+  goalId: text(),
+  // Goals from before the goal table. moveLegacyGoals in legacy-goals.ts empties it, and nothing writes it.
   capMicros: bigint({ mode: "bigint" }),
-  // Model-authored steps and progress. The writer timestamps the latest 50 distinct
-  // consecutive updates and the result. Never used for authorization or filtered in SQL.
   board: jsonb().$type<{
-    // Only ordinary scheduled tasks use this key. A goal has its own pause rules.
     taskPausedFor?: "creator_left" | "delivery_failed";
     plan: { step: string; done: boolean }[];
-    progress?: string;
-    waitingFor?: string;
-    // The first line of an approval card that is open in the thread.
-    approval?: string;
     log: { at: string; text: string }[];
-    result?: string;
   }>(),
   id: text().primaryKey().$defaultFn(cuid),
   organizationId: text().notNull(),
@@ -573,6 +634,7 @@ export const reminder = pgTable("reminder", {
   dayOfMonth: integer(),
   everyMinutes: integer(),
   instruction: text().notNull(),
+  // once, interval, weekly, monthly, or event: a goal's task that the event handler pointing at it starts.
   kind: text().notNull(),
   localStart: timestamp({ precision: 0 }),
   minuteOfDay: integer(),
@@ -608,7 +670,17 @@ export const reminder = pgTable("reminder", {
     foreignColumns: [organization.id],
     name: "reminder_organizationId_fkey"
   }).onUpdate("cascade").onDelete("cascade"),
+  foreignKey({
+    columns: [table.organizationId, table.goalId],
+    foreignColumns: [goal.organizationId, goal.id],
+    name: "reminder_goal_fkey",
+  }).onUpdate("cascade").onDelete("cascade"),
   uniqueIndex("reminder_org_id_key").on(table.organizationId, table.id),
+  index("reminder_goalId_idx").on(table.goalId),
+  check("reminder_goal_task_check", sql`(${table.executionMode} = 'goal') = (${table.goalId} IS NOT NULL) AND
+    (${table.kind} <> 'event' OR ${table.goalId} IS NOT NULL) AND
+    (${table.goalId} IS NULL OR ${table.visibility} = 'personal' AND num_nonnulls(${table.chatId}, ${table.createdByUserId},
+      ${table.capMicros}, ${table.board}, ${table.contextMode}, ${table.aisaBudgetMicros}) = 0)`),
   uniqueIndex("reminder_unfinished_goal_key").on(table.chatId)
     .where(sql`${table.capMicros} IS NOT NULL AND ${table.status} IN ('active', 'paused')`),
   check("reminder_goal_check", sql`${table.capMicros} IS NULL OR
@@ -618,8 +690,8 @@ export const reminder = pgTable("reminder", {
   uniqueIndex("reminder_memory_chat_key").on(table.chatId).where(sql`("executionMode" = 'memory'::text)`),
   index("reminder_organizationId_status_idx").on(table.organizationId, table.status),
   index("reminder_status_nextRunAt_idx").on(table.status, table.nextRunAt),
-  check("reminder_execution_mode_check", sql`(("executionMode" = ANY (ARRAY['turn'::text, 'memory'::text])) AND (("executionMode" <> 'memory'::text) OR (("chatId" IS NOT NULL) AND (visibility = 'org'::text) AND ("createdByUserId" IS NULL))))`),
-  check("reminder_schedule_check", sql`((weekdays IS NOT NULL) AND (((kind = 'once'::text) AND ("localStart" IS NOT NULL) AND ("minuteOfDay" IS NULL) AND (cardinality(weekdays) = 0) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" IS NULL)) OR ((kind = 'weekly'::text) AND ("localStart" IS NULL) AND (("minuteOfDay" >= 0) AND ("minuteOfDay" <= 1439)) AND ((cardinality(weekdays) >= 1) AND (cardinality(weekdays) <= 7)) AND (weekdays <@ ARRAY[1, 2, 3, 4, 5, 6, 7]) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" IS NULL)) OR ((kind = 'monthly'::text) AND ("localStart" IS NULL) AND (("minuteOfDay" >= 0) AND ("minuteOfDay" <= 1439)) AND (cardinality(weekdays) = 0) AND (("dayOfMonth" >= 1) AND ("dayOfMonth" <= 31)) AND ("everyMinutes" IS NULL)) OR ((kind = 'interval'::text) AND ("localStart" IS NOT NULL) AND ("minuteOfDay" IS NULL) AND (cardinality(weekdays) = 0) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" >= 10))))`),
+  check("reminder_execution_mode_check", sql`(("executionMode" = ANY (ARRAY['turn'::text, 'memory'::text, 'goal'::text])) AND (("executionMode" <> 'memory'::text) OR (("chatId" IS NOT NULL) AND (visibility = 'org'::text) AND ("createdByUserId" IS NULL))))`),
+  check("reminder_schedule_check", sql`((weekdays IS NOT NULL) AND (((kind = 'once'::text) AND ("localStart" IS NOT NULL) AND ("minuteOfDay" IS NULL) AND (cardinality(weekdays) = 0) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" IS NULL)) OR ((kind = 'weekly'::text) AND ("localStart" IS NULL) AND (("minuteOfDay" >= 0) AND ("minuteOfDay" <= 1439)) AND ((cardinality(weekdays) >= 1) AND (cardinality(weekdays) <= 7)) AND (weekdays <@ ARRAY[1, 2, 3, 4, 5, 6, 7]) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" IS NULL)) OR ((kind = 'monthly'::text) AND ("localStart" IS NULL) AND (("minuteOfDay" >= 0) AND ("minuteOfDay" <= 1439)) AND (cardinality(weekdays) = 0) AND (("dayOfMonth" >= 1) AND ("dayOfMonth" <= 31)) AND ("everyMinutes" IS NULL)) OR ((kind = 'interval'::text) AND ("localStart" IS NOT NULL) AND ("minuteOfDay" IS NULL) AND (cardinality(weekdays) = 0) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" >= 10)) OR ((kind = 'event'::text) AND ("localStart" IS NULL) AND ("minuteOfDay" IS NULL) AND (cardinality(weekdays) = 0) AND ("dayOfMonth" IS NULL) AND ("everyMinutes" IS NULL))))`),
   check("reminder_status_check", sql`(status = ANY (ARRAY['active'::text, 'paused'::text, 'cancelled'::text, 'completed'::text]))`),
   check("reminder_visibility_check", sql`(visibility = ANY (ARRAY['org'::text, 'personal'::text]))`),
   check("reminder_context_mode_check", sql`(("contextMode" IS NULL) OR ("contextMode" = 'task'::text) OR (("contextMode" = 'conversation'::text) AND (visibility = 'personal'::text OR "capMicros" IS NOT NULL)))`),
@@ -1050,7 +1122,7 @@ export const eventSource = pgTable("event_source", {
 ]);
 
 export const eventHandler = pgTable("event_handler", {
-  // A goal handler filters provider fields before admission and wakes its reminder instead of a new session.
+  // A goal's handler filters provider fields before admission and starts its event task instead of a new session. One task per handler.
   reminderId: text(),
   match: jsonb().$type<Record<string, (string | number | boolean)[]>>(),
   id: text().primaryKey().$defaultFn(cuid),
@@ -1309,6 +1381,8 @@ export const activityItem = pgTable("activity_item", {
   /** Opens the approval card: a link, or a path in the console. */
   url: text(),
   /** The goal that asked. */
+  goalId: text(),
+  /** The same for a goal from before the goal table. moveLegacyGoals empties it. */
   reminderId: text(),
   occurrenceId: text().references(() => reminderOccurrence.id, { onDelete: "cascade" }),
   seenAt: timestamp({ precision: 3 }),
@@ -1324,12 +1398,17 @@ export const activityItem = pgTable("activity_item", {
     foreignColumns: [reminder.organizationId, reminder.id],
     name: "activity_item_reminder_fkey",
   }).onDelete("cascade"),
+  foreignKey({
+    columns: [t.organizationId, t.goalId],
+    foreignColumns: [goal.organizationId, goal.id],
+    name: "activity_item_goal_fkey",
+  }).onDelete("cascade"),
   index("activity_item_organizationId_userId_at_idx").on(t.organizationId, t.userId, t.at),
   uniqueIndex("activity_item_occurrenceId_key").on(t.occurrenceId),
   check("activity_item_kind_check", sql`CASE ${t.kind}
-    WHEN 'approval' THEN ${t.title} IS NOT NULL AND ${t.channel} IS NOT NULL AND num_nonnulls(${t.reminderId}, ${t.occurrenceId}) = 0
-    WHEN 'question' THEN ${t.title} IS NOT NULL AND ${t.reminderId} IS NOT NULL AND num_nonnulls(${t.channel}, ${t.room}, ${t.url}, ${t.occurrenceId}) = 0
-    WHEN 'run' THEN ${t.occurrenceId} IS NOT NULL AND num_nonnulls(${t.title}, ${t.channel}, ${t.room}, ${t.url}, ${t.reminderId}) = 0
+    WHEN 'approval' THEN ${t.title} IS NOT NULL AND ${t.channel} IS NOT NULL AND num_nonnulls(${t.goalId}, ${t.reminderId}, ${t.occurrenceId}) = 0
+    WHEN 'question' THEN ${t.title} IS NOT NULL AND num_nonnulls(${t.goalId}, ${t.reminderId}) = 1 AND num_nonnulls(${t.channel}, ${t.room}, ${t.url}, ${t.occurrenceId}) = 0
+    WHEN 'run' THEN ${t.occurrenceId} IS NOT NULL AND num_nonnulls(${t.title}, ${t.channel}, ${t.room}, ${t.url}, ${t.goalId}, ${t.reminderId}) = 0
     ELSE false END`),
   check("activity_item_outcome_check", sql`${t.outcome} IS NULL OR ${t.outcome} = 'dismissed' OR CASE ${t.kind}
     WHEN 'approval' THEN ${t.outcome} IN ('approved', 'denied', 'expired', 'withdrawn')

@@ -80,16 +80,13 @@ export async function getActivity(actor: OrgActor): Promise<ActivityFeed> {
       return match?.[1] ? [match[1]] : [];
     });
     if (candidateIds.length) {
-      const rows = await db.query.reminder.findMany({
+      const rows = await db.query.goal.findMany({
         where: { organizationId, id: { in: [...new Set(candidateIds)] } },
-        columns: { id: true, board: true },
+        columns: { id: true, postTo: true },
       });
       webGoalIds = new Set(
         rows
-          .filter((row) => {
-            const board = row.board as GoalRow["board"];
-            return !(board?.postTo && readTeamsDestination(board.postTo));
-          })
+          .filter((row) => !(row.postTo && readTeamsDestination(row.postTo)))
           .map((row) => row.id),
       );
     }
@@ -113,7 +110,7 @@ export async function getActivity(actor: OrgActor): Promise<ActivityFeed> {
       return { id: approvalItemId(card.sessionId, card.interactionId), at: card.at, direct: card.direct, ...mapped };
     }),
     ...questions.map(({ goal, direct, room, origin, slackUrl }) => {
-      const base = questionItem(goal, goal.board!.waitingFor!);
+      const base = questionItem(goal, goal.board.waitingFor!);
       const routed = !unified
         ? base
         : origin === "slack" && slackUrl
@@ -121,7 +118,7 @@ export async function getActivity(actor: OrgActor): Promise<ActivityFeed> {
           : origin === "web"
             ? { ...base, url: null, href: unifiedGoalChatHref(goal.id) }
             : base;
-      return { id: questionItemId(goal), at: goal.board?.waitingSince ?? null, direct, room, ...routed };
+      return { id: questionItemId(goal), at: goal.board.waitingSince ?? null, direct, room, ...routed };
     }),
     ...runs.filter(({ id }) => !cards.some(({ run }) => run === id)).map((run) => ({ at: run.at, direct: run.direct, ...runItem(run, null) })),
   ];
@@ -231,11 +228,11 @@ async function handledRuns(actor: OrgActor, ids: string[]) {
 export async function getActivityHistory(actor: OrgActor, { source = null, before = null }: { source?: ActivitySource | null; before?: string | null } = {}): Promise<ActivityPage> {
   const found = await handledIds(actor, { source, before, limit: PAGE + 1 }), page = found.slice(0, PAGE);
   const kept = await keptItems(actor, page.map(({ id }) => id));
-  const goalIds = [...kept.values()].flatMap((row) => row.reminderId ?? []);
+  const goalIds = [...kept.values()].flatMap((row) => row.goalId ?? []);
   const [runs, chats, goals] = await Promise.all([
     handledRuns(actor, page.flatMap(({ id }) => (kept.get(id)?.kind ?? "run") === "run" ? [id] : [])),
     chatUrls([...kept.values()].flatMap((row) => row.channel ?? [])),
-    goalIds.length ? db.query.reminder.findMany({ where: { id: { in: goalIds } }, columns: { id: true, title: true } }) : [],
+    goalIds.length ? db.query.goal.findMany({ where: { id: { in: goalIds } }, columns: { id: true, title: true } }) : [],
   ]);
   const newest = Date.now() - NEW_RESULT_DAYS * 86_400_000;
   return {
@@ -247,7 +244,7 @@ export async function getActivityHistory(actor: OrgActor, { source = null, befor
         return [{ ...run, at: time, outcome: row?.outcome ?? "done", unread: !row && !silent && at.getTime() > newest }];
       }
       if (!row?.outcome) return [];
-      const goal = goals.find((each) => each.id === row.reminderId);
+      const goal = goals.find((each) => each.id === row.goalId);
       const shown = goal ? { room: null, ...questionItem(goal, row.title!) } : row.channel ? approvalItem({ ...row, channel: row.channel, title: row.title! }, chats) : null;
       // The member gave every other outcome themselves. What ran out may be news to them.
       return shown ? [{ id, at: time, direct: false, ...shown, outcome: row.outcome, unread: row.outcome === "expired" && !row.seenAt && Boolean(shown.url ?? shown.href) }] : [];
@@ -257,7 +254,7 @@ export async function getActivityHistory(actor: OrgActor, { source = null, befor
 }
 
 /** One of the member's own items, looked up again so that an ID from elsewhere finds nothing. `open`: it still waits. */
-async function findItem(actor: OrgActor, id: string): Promise<{ row?: Kept; values?: Pick<NewItem, "id" | "kind" | "title" | "channel" | "room" | "url" | "reminderId" | "occurrenceId">; open: boolean } | null> {
+async function findItem(actor: OrgActor, id: string): Promise<{ row?: Kept; values?: Pick<NewItem, "id" | "kind" | "title" | "channel" | "room" | "url" | "goalId" | "occurrenceId">; open: boolean } | null> {
   const row = (await keptItems(actor, [id])).get(id);
   if (!row || row.kind === "run") {
     const run = await db.query.reminderOccurrence.findFirst({
@@ -271,7 +268,7 @@ async function findItem(actor: OrgActor, id: string): Promise<{ row?: Kept; valu
   }
   if (!row || row.kind === "question") {
     const goal = (await goalsWithQuestion(actor)).find((each) => questionItemId(each) === id);
-    if (goal) return { row, values: { id, kind: "question", title: goal.board!.waitingFor, reminderId: goal.id }, open: true };
+    if (goal) return { row, values: { id, kind: "question", title: goal.board.waitingFor, goalId: goal.id }, open: true };
   }
   return row ? { row, open: false } : null;
 }

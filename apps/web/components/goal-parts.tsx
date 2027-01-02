@@ -293,8 +293,15 @@ const WATCH_KEYS: Record<GoalWatch["on"], TranslationKey> = {
 /** What continues the goal before its next check, in one line. */
 export function GoalWatches({ watches }: { watches: readonly GoalWatch[] }) {
   const { t, locale } = useLocale();
-  const names = watches.map(({ on, name }) => t(WATCH_KEYS[on], { name }));
-  return <p className="text-muted-foreground">{t("goalsWatches", { list: new Intl.ListFormat(locale, { type: "disjunction" }).format(names) })}</p>;
+  const list = (type: "disjunction" | "conjunction", reconnect: boolean) =>
+    new Intl.ListFormat(locale, { type }).format(watches.filter((watch) => Boolean(watch.reconnect) === reconnect).map(({ on, name }) => t(WATCH_KEYS[on], { name })));
+  const working = list("disjunction", false), lost = list("conjunction", true);
+  return (
+    <>
+      {working ? <p className="text-muted-foreground">{t("goalsWatches", { list: working })}</p> : null}
+      {lost ? <p className="text-muted-foreground">{t("goalsWatchReconnect", { list: lost })}</p> : null}
+    </>
+  );
 }
 
 /** Whether motion is off for this person. */

@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire, registerHooks } from "node:module";
 import { after, test, type TestContext } from "node:test";
 import { changeGoal, db, openChannelSecret, parseWebThreadId, startGoal, tables, webConversationThreadId, webThreadId, type GoalActor } from "@waka/db";
-import { dropTestUsers, makeTestMember, makeTestUser } from "@waka/db/testing";
+import { storedGoal, dropTestUsers, makeTestMember, makeTestUser } from "@waka/db/testing";
 import { and, eq, inArray, like, sql } from "drizzle-orm";
 import { emptySessionView, foldEvents, type InteractionRequest } from "eve/events";
 import { SessionStrandedError } from "eve/channels";
@@ -97,8 +97,8 @@ async function goalsWorkspace(t: TestContext) {
   const call = (ctx: ToolContext, input: Record<string, unknown>) => approvalCard(goal, input, ctx).unapproved();
   const readGoals = async (ctx: ToolContext, input = {}) => await call(ctx, { action: "read", ...input }) as
     { goals: { title: string; path: string; status: string; progress?: string; waitingFor?: string }[]; accounts?: { label?: string }[] };
-  const stored = async (id: string) => (await db.query.reminder.findFirst({ where: { id }, with: { chat: true } }))!;
-  const postTo = async (id: string) => ((await stored(id)).board as { postTo?: string }).postTo;
+  const stored = storedGoal;
+  const postTo = async (id: string) => (await stored(id)).postTo ?? undefined;
   setSessionResolverForTests(async () => userId);
   setActiveOrgResolverForTests(async () => orgId);
   t.after(() => { setSessionResolverForTests(); setActiveOrgResolverForTests(); });
@@ -189,7 +189,7 @@ async function goalsWorkspace(t: TestContext) {
     let wake: object | undefined;
     /** A check asks for this and waits, as Eve reports it to the goal and to the web channel. */
     async function asks(request: Pick<InteractionRequest, "kind" | "prompt" | "options">) {
-      if (!wake) await dispatchDueReminders(async job => { wake = job.auth; }, (await stored(id)).nextRunAt!, { reminderIds: [id] });
+      if (!wake) await dispatchDueReminders(async job => { wake = job.auth; }, (await stored(id)).nextRunAt!, { goalIds: [id] });
       const sessionId = randomUUID(), interactionId = randomUUID(), turnId = randomUUID(), callId = randomUUID();
       const view = eveView.emptySessionView(), channelState = { ...adapter.state }, facts: object[] = [];
       const session = { id: sessionId, sessionId, auth: { current: wake as Sent["auth"] }, turn: { id: turnId } };
@@ -276,16 +276,16 @@ for (const scope of scopes) test("a goal approved in a Teams " + scope + " chat 
   assert.equal(row.chat.threadRootId, f.memberId);
   assert.equal(parseWebThreadId(row.chat.channelId)?.memberId, f.memberId);
   assert.notEqual(row.chat.channelId, webThreadId(f.memberId), "a conversation of its own");
-  assert.equal(row.createdByUserId, f.userId);
+  assert.equal(row.ownerUserId, f.userId);
   assert.equal(row.status, "active");
   assert.equal(row.visibility, "personal");
   assert.equal(f.inbox.length, 1, "approval dispatches the first check immediately");
   assert.equal(f.inbox[0]!.auth.attributes.goalId, row.id);
   assert.equal(f.inbox[0]!.auth.attributes.webThreadId, row.chat.channelId);
   const duplicate = t.mock.fn(async () => {});
-  await dispatchDueReminders(duplicate, new Date(), { reminderIds: [row.id] });
+  await dispatchDueReminders(duplicate, new Date(), { goalIds: [row.id] });
   assert.equal(duplicate.mock.callCount(), 0);
-  assert.equal((await db.query.reminderOccurrence.findMany({ where: { reminderId: row.id } })).length, 1);
+  assert.equal((await db.query.reminderOccurrence.findMany({ where: { reminder: { goalId: row.id } } })).length, 1);
   const grants = await db.query.chatStateCache.findFirst({ where: { keyPrefix: "web",
     cacheKey: `goal-grants:${row.id}:${f.userId}:${row.chat.channelId}` } });
   assert.equal(JSON.parse(grants!.value).length, 1, "the first check receives the approved account");
@@ -383,7 +383,7 @@ for (const scope of scopes) test("a goal from a Teams " + scope + " chat asks it
   assert.equal(approval.text, "The goal Orders needs your approval.\nSend the email to Anna?\nSubject: Orders");
   assert.deepEqual(approval.buttons, ["Approve", "Deny", "View goal"]);
   assert.deepEqual(said(), line);
-  await db.update(tables.reminder).set({ capMicros: BigInt(1000) }).where(eq(tables.reminder.id, id));
+  await db.update(tables.goal).set({ capMicros: BigInt(1000) }).where(eq(tables.goal.id, id));
   for (const [reason, words] of [["cap", "reached its credit cap and is paused. You can raise the cap on its page."],
     ["credits", "is paused because your team is out of credits. Once it has credits, resume it on its page."]] as const) {
     await pauseGoalWithNotice(f.orgId, id, reason);
@@ -436,13 +436,13 @@ test("a result never enters a room that is no longer allowed, and a goal ends wh
   limit.mock.restore();
   assert.deepEqual(f.state.posts, []);
   for (const page of [joined, other, refused, silent]) {
-    const row = await db.query.reminder.findFirst({ where: { chat: { channelId: page.threadId } } });
+    const row = await db.query.goal.findFirst({ where: { chat: { channelId: page.threadId } } });
     assert.equal(row?.status, "completed");
   }
 
   f.state.mode = "ok";
   await db.delete(tables.member).where(eq(tables.member.id, f.memberId));
-  const row = await db.query.reminder.findFirst({ where: { chat: { channelId: removed.threadId } } });
+  const row = await db.query.goal.findFirst({ where: { chat: { channelId: removed.threadId } } });
   await notifyWebGoal(row!.id, "finished");
   assert.deepEqual(f.state.posts, [], "the owner left the team");
 });
@@ -481,11 +481,11 @@ test("after a handover the result still goes to the room only if the new owner i
     for (const change of [{ action: "people", memberIds: [memberId] }, { action: "offer", memberId }]) assert.ok((await changeGoalForMember(owner, id, change)).ok);
     Object.assign(f.state, meanwhile, { lookups: 0 });
     const accepted = await changeGoalForMember({ ...owner, userId: colleague }, id, { action: "accept" });
-    assert.ok(accepted.ok && accepted.goalId);
-    const { chat } = await f.stored(accepted.goalId), { lookups } = f.state;
+    assert.ok(accepted.ok);
+    const { chat } = await f.stored(id), { lookups } = f.state;
     f.state.posts.length = 0;
-    return { lookups, place: await f.postTo(accepted.goalId), finish: () => changeGoal({ app: "web", organizationId: f.orgId, userId: colleague, memberId, threadId: chat!.channelId },
-      accepted.goalId!, { action: "finish", result: "Total: 12" }).then(() => notifyWebGoal(accepted.goalId!, "finished")) };
+    return { lookups, place: await f.postTo(id), finish: () => changeGoal({ app: "web", organizationId: f.orgId, userId: colleague, memberId, threadId: chat!.channelId },
+      id, { action: "finish", result: "Total: 12" }).then(() => notifyWebGoal(id, "finished")) };
   }
   for (const scope of ["groupChat", "channel"] as const) for (const gone of [false, true]) {
     // Whoever left the company is usually gone from the room too.

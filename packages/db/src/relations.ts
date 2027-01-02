@@ -91,7 +91,14 @@ export const relations = defineRelations(tables, (r) => ({
     organization: r.one.organization({ from: r.slackConnection.organizationId, to: r.organization.id, optional: false }),
     createdBy: r.one.user({ from: r.slackConnection.createdById, to: r.user.id }),
   },
+  goal: {
+    organization: r.one.organization({ from: r.goal.organizationId, to: r.organization.id, optional: false }),
+    owner: r.one.user({ from: r.goal.ownerUserId, to: r.user.id }),
+    chat: r.one.chat({ from: [r.goal.chatId, r.goal.organizationId], to: [r.chat.id, r.chat.organizationId], optional: false }),
+    tasks: r.many.reminder({ from: r.goal.id, to: r.reminder.goalId }),
+  },
   reminder: {
+    goal: r.one.goal({ from: r.reminder.goalId, to: r.goal.id }),
     organization: r.one.organization({ from: r.reminder.organizationId, to: r.organization.id, optional: false }),
     createdBy: r.one.user({ from: r.reminder.createdByUserId, to: r.user.id }),
     chat: r.one.chat({ from: [r.reminder.chatId, r.reminder.organizationId], to: [r.chat.id, r.chat.organizationId] }),

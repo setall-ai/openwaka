@@ -17,7 +17,7 @@ export async function liveScheduledTask(auth: MemberAuth) {
       reminder: {
         columns: {
           id: true, organizationId: true, createdByUserId: true, visibility: true, executionMode: true, status: true, kind: true,
-          capMicros: true, aisaBudgetMicros: true,
+          aisaBudgetMicros: true,
         },
       },
     },

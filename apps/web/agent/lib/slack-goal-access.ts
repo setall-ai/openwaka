@@ -8,20 +8,20 @@ import { readableSlackSource, SLACK_EVENT_ACCESS_CACHE_PREFIX } from "./slack-ev
 // skipping a channel does not mean its owner lost access to the whole workspace.
 const channelSources = sql`
   FROM event_source s JOIN event_handler h ON h."sourceId" = s.id JOIN reminder r ON r.id = h."reminderId"
-  JOIN chat c ON c.id = r."chatId"
+  JOIN goal g ON g.id = r."goalId" JOIN chat c ON c.id = g."chatId"
   WHERE s.kind = 'slack_channel' AND s.status = 'active' AND h.status = 'active'
     AND s."slackEventTypes" @> '["message"]' AND s."slackChannelId" IS NOT NULL AND s."slackTeamId" IS NOT NULL
-    AND s."ownerMemberId" = c."threadRootId"`;
+    AND r.status = 'active' AND s."ownerMemberId" = c."threadRootId"`;
 
 const channelWatches = sql`${channelSources} AND c.platform = 'slack'`;
 
-const watches = sql`${channelWatches} AND r.status = 'active'`;
+const watches = sql`${channelWatches} AND g.status = 'active'`;
 
 /** A paused goal can still have active handlers. Check their channels live before reporting a successful chat resume. */
 export async function requireSlackWatchAccess(org: string, member: string, id: string) {
   const channels = await db.execute<{ team: string; channel: string; origin: string }>(sql`
     SELECT DISTINCT s."slackTeamId" AS team, s."slackChannelId" AS channel, split_part(c."channelId", ':', 1) AS origin
-    ${channelWatches} AND r.id = ${id} AND r.status = 'paused' AND s."organizationId" = ${org} AND s."ownerMemberId" = ${member}`, "objects");
+    ${channelWatches} AND g.id = ${id} AND g.status = 'paused' AND s."organizationId" = ${org} AND s."ownerMemberId" = ${member}`, "objects");
   for (const { team, channel, origin } of channels) {
     let leftOrigin = false;
     const access = await readableSlackSource(org, member, channel, team, {
@@ -35,10 +35,10 @@ export async function requireSlackWatchAccess(org: string, member: string, id: s
 export async function watchesSlackMessage(attrs: Record<string, unknown>, team: string, channel: string, threadId: string, ts: string) {
   const { goalId, orgId, memberId, scheduledChatId } = attrs;
   const rows = await db.execute<{ match: Record<string, (string | number | boolean)[]> }>(sql`
-    SELECT h.match ${channelSources} AND c.platform IN ('slack', 'web') AND r.status = 'active'
+    SELECT h.match ${channelSources} AND c.platform IN ('slack', 'web') AND g.status = 'active'
       AND s."organizationId" = ${orgId} AND s."ownerMemberId" = ${memberId}
       AND s."slackTeamId" = ${team} AND s."slackChannelId" = ${channel}
-      AND r.id = ${goalId} AND c.id = ${scheduledChatId}`, "objects");
+      AND g.id = ${goalId} AND c.id = ${scheduledChatId}`, "objects");
   const fields: Record<string, string> = { channel, threadId, ts };
   // Reject unrelated lookups before calling Slack. Only the live message can confirm its author.
   const matches = rows.filter(({ match }) => match && Object.keys(match).length &&
@@ -53,7 +53,7 @@ export function checkSlackWatches(org: string, member: string, channel: string, 
     const originOnly = loss.cause === "left" && audience === "public";
     // Re-read after Slack answered. The owner may have removed the watch in the meantime.
     const goals = await db.execute<{ id: string; name: string }>(sql`
-      SELECT DISTINCT r.id, s.name ${watches} AND s."organizationId" = ${org} AND s."slackTeamId" = ${team}
+      SELECT DISTINCT g.id, s.name ${watches} AND s."organizationId" = ${org} AND s."slackTeamId" = ${team}
       AND s."slackChannelId" = ${channel} AND s."ownerMemberId" = ${member}
       ${originOnly ? sql`AND split_part(c."channelId", ':', 1) = s."slackChannelId"` : sql``}`, "objects");
     for (const { id, name } of goals) {

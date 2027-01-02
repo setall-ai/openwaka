@@ -84,7 +84,7 @@ for (const full of [false, true]) test("work that a check goes on with after a l
   const { actor, owner, orgId, posted, spent, read } = await fixture(t);
   const row = await startGoal(actor, { title: "Orders", instruction: "Count orders", plan: ["Count"], capMicros: BigInt(5_000) });
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+  await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { goalIds: [row.id] });
   const model = pricedModel([{ tool: "send", costUsd: full ? 0.006 : 0.001 }, { costUsd: 0.002 }]);
   const agent = createAgent({ model, hooks: [credits, scheduled, goalsHook], tools: { send } });
   t.after(() => agent.close());
@@ -135,7 +135,7 @@ for (const end of ["cap", "finish", "stop"] as const) test("the work that begins
   assert.equal(model.doStreamCalls.length, 3, "the first work always finishes");
   assert.equal(await spent(row.id), BigInt(9_500), "two model calls, one lookup and the browser");
   assert.equal(await goalTalkSpend(orgId, row.id), BigInt(4_000), "the call that wrote the plan");
-  assert.equal((await read(row.id)).status, { cap: "paused", finish: "completed", stop: "cancelled" }[end]);
+  assert.equal((await read(row.id)).status, { cap: "paused", finish: "completed", stop: "stopped" }[end]);
   assert.equal((await posted()).length, end === "cap" ? 1 : 0);
 
   // Both jobs settle after the approval. Only one was submitted after it.
@@ -150,10 +150,6 @@ for (const end of ["cap", "finish", "stop"] as const) test("the work that begins
   if (end !== "cap") return;
   await assert.rejects(changeVisibleGoal(actor, row.id, { action: "cap", capMicros: BigInt(10_200) }));
   assert.equal((await changeVisibleGoal(actor, row.id, { action: "cap", capMicros: BigInt(20_000) })).status, "active");
-  // A goal from before the start was recorded keeps its numbers.
-  await db.delete(tables.chatStateCache).where(eq(tables.chatStateCache.cacheKey, row.id));
-  assert.equal(await spent(row.id), BigInt(0));
-  assert.equal(await goalTalkSpend(orgId, row.id), null);
 });
 
 for (const state of ["active", "pause", "stop", "cap"] as const) test("concurrent dispatchers claim a due web check once: " + state, async t => {
@@ -165,7 +161,7 @@ for (const state of ["active", "pause", "stop", "cap"] as const) test("concurren
   const initial = state === "cap" ? 5_000 : 500;
   await recordTurnCharge({ auth, sessionId: "session", turnId: "start", chargeId: "model:start", costMicrosUsd: initial });
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  const dispatch = () => dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+  const dispatch = () => dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { goalIds: [row.id] });
   await Promise.all([dispatch(), dispatch()]);
   assert.equal(jobs.length, state === "active" ? 1 : 0);
   if (state === "cap") assert.equal((await read(row.id)).status, "paused");

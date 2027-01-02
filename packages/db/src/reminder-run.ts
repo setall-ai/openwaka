@@ -4,7 +4,8 @@ import * as tables from "./schema";
 import { and, eq, gt, inArray, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 
-import { ensureGoalCheck, pauseGoal } from "./goals";
+import { claimedGoalRun, goalBusy, type GoalEvent } from "./goal-tasks";
+import type { GoalRow } from "./goals";
 import { ensureChat, parseWebThreadId } from "./chat";
 
 import { errorReason } from "./failure-reason";
@@ -55,7 +56,8 @@ type ScheduledTarget = {
 /** A due occurrence stays pending until startScheduledTurn claims it for Eve. */
 export type ScheduledRunJob = {
   gmailReply?: { sourceId: string; threadId: string; connectionId: string; account: string; version: number };
-  goal?: Pick<typeof tables.reminder.$inferSelect, "capMicros" | "board">;
+  /** The goal this run belongs to. Title and instruction below are the task's own. */
+  goal?: GoalRow;
   occurrenceId: string;
   trigger: "manual" | "schedule";
   scheduleKind: string;
@@ -243,13 +245,7 @@ async function prepareReminderOccurrence(input: {
   }
 
   const resolved = await resolveScheduledTarget(reminder);
-  if (reminder.capMicros !== null && (!resolved.ok || !resolved.target.memberId)) {
-    const paused = await pauseGoal(reminder.organizationId, reminder.id);
-    await skipPendingOccurrence(occurrence.id);
-    return { outcome: "skipped", reason: !paused ? null : !resolved.ok && resolved.reason === "web_member_unavailable"
-      ? "web_member_unavailable" : "slack_member_unavailable" };
-  }
-  if (input.pauseDeparted && !resolved.ok && reminder.capMicros === null && reminder.executionMode === "turn" && reminder.createdByUserId !== null) {
+  if (input.pauseDeparted && !resolved.ok && reminder.executionMode === "turn" && reminder.createdByUserId !== null) {
     const stillMember = await db.query.member.findFirst({
       where: { organizationId: reminder.organizationId, userId: reminder.createdByUserId },
       columns: { id: true },
@@ -270,7 +266,6 @@ async function prepareReminderOccurrence(input: {
   }
   input.dispatch({
     occurrenceId: occurrence.id,
-    ...(reminder.capMicros !== null && { goal: { capMicros: reminder.capMicros, board: reminder.board } }),
     trigger: occurrence.trigger === "manual" ? "manual" : "schedule",
     scheduleKind: reminder.kind,
     reminderId: reminder.id,
@@ -383,14 +378,13 @@ export async function startScheduledTurn(input: {
   chatId: string;
   parts: MessagePart[];
   createdByUserId: string | null;
+  goalId?: string;
   now?: Date;
-}): Promise<{ turnId: string; segmentId: string } | null> {
+}): Promise<{ turnId: string; segmentId: string; events?: GoalEvent[] } | null> {
   const turnId = randomUUID();
   const segmentId = randomUUID();
   const parts = JSON.stringify(boundRow(input.parts));
   const started = await withPendingOccurrence(input.occurrenceId, async (tx) => {
-    // A goal can also move the check while this occurrence is queued. Its one-off
-    // slot is always UTC, even after the poll cleared nextRunAt.
     const owner = await tx.query.reminderOccurrence
       .findFirst({
         where: { id: input.occurrenceId },
@@ -400,9 +394,11 @@ export async function startScheduledTurn(input: {
     // Serialize a due slot with the event admission and cancellation. An early check may still
     // decide this is an automatic response. Leave the slot pending until that check settles.
     const r = tables.reminder;
-    const [task] = await tx.select({ id: r.id, status: r.status, kind: r.kind, capMicros: r.capMicros, localStart: r.localStart })
-      .from(r).where(eq(r.id, owner.reminderId)).for("no key update");
-    if (task.status === "active" && task.kind === "once" && task.capMicros === null && owner.trigger === "schedule") {
+    const [task] = await tx.select({ id: r.id, status: r.status, kind: r.kind, goalStatus: tables.goal.status })
+      .from(r).leftJoin(tables.goal, eq(tables.goal.id, r.goalId)).where(eq(r.id, owner.reminderId)).for("no key update", { of: r });
+    // Another run of the goal started since this one was picked. It stays in the queue.
+    if (input.goalId && await goalBusy(tx, input.goalId, input.now)) return false;
+    if (!input.goalId && task.status === "active" && task.kind === "once" && owner.trigger === "schedule") {
       const { eventHandler: handler, eventHandlerRun: run, message } = tables;
       const [checking] = await tx.select({ id: run.id }).from(handler)
         .innerJoin(run, eq(run.handlerId, handler.id)).innerJoin(message, eq(message.turnId, run.turnMessageId))
@@ -410,9 +406,7 @@ export async function startScheduledTurn(input: {
           gt(run.startedAt, new Date(Date.now() - 30 * 60_000)))).limit(1);
       if (checking) return false;
     }
-    const moved = task.capMicros !== null && owner.trigger === "schedule" &&
-      task.localStart?.getTime() !== owner.scheduledAt.getTime();
-    if (task.status !== "active" || moved) {
+    if (task.status !== "active" || (input.goalId && task.goalStatus !== "active")) {
       await tx
         .update(tables.reminderOccurrence)
         .set({ status: "skipped" })
@@ -439,10 +433,11 @@ export async function startScheduledTurn(input: {
         scheduledAt: tables.reminderOccurrence.scheduledAt,
       })
       .then(([row]) => requireRow(row));
+    if (input.goalId) return claimedGoalRun(tx, row.reminderId, input.occurrenceId);
     await completeOnceIfThisSlot(tx, row.reminderId, row.scheduledAt);
-    return true;
-  });
-  return started.owned && started.value ? { turnId, segmentId } : null;
+    return [];
+  }, input.goalId);
+  return started.owned && started.value ? { turnId, segmentId, events: started.value } : null;
 }
 
 /** Maximum items per tick. Do not restart pagination from the beginning. */
@@ -457,7 +452,7 @@ const MAX_CATCH_UP_DELAY_MS = 60 * 60_000;
 const REMINDER_EXECUTE_MAX_ATTEMPTS = 5;
 
 /** On a pre-start error, increment the count only if still pending. Mark failed at the limit and report whether retries were abandoned. */
-async function noteOccurrenceStartFailed(occurrenceId: string, reason: string): Promise<boolean> {
+export async function noteOccurrenceStartFailed(occurrenceId: string, reason: string): Promise<boolean> {
   const updated = await withPendingOccurrence(occurrenceId, async (tx) => {
     const row = await tx
       .update(tables.reminderOccurrence)
@@ -492,7 +487,7 @@ export type DepartedCreatorPausedTask = {
 
 /**
  * Pause active ordinary turn reminders whose creator is no longer a member of the organization.
- * Goals handle departure via their own board/access flow; installation-owned tasks (createdByUserId IS NULL) are left alone.
+ * Goals pause on their own; installation-owned tasks (createdByUserId IS NULL) are left alone.
  */
 export async function pauseDepartedCreatorReminders(organizationIds: string[], limit = 50): Promise<DepartedCreatorPausedTask[]> {
   if (!organizationIds.length) return [];
@@ -545,7 +540,8 @@ export async function pollDueReminders(input: {
   let missed = 0;
   const reminderFilter = input.reminderIds ? { id: { in: input.reminderIds } } : {};
   const executionFilter = { OR: [
-    { executionMode: "turn" },
+    // A goal's tasks run through pollGoalTasks. A row with a cap is a goal that moveLegacyGoals has not moved yet.
+    { executionMode: "turn", capMicros: { isNull: true as const } },
     { executionMode: "memory", organizationId: { in: input.memoryOrganizationIds ?? [] } },
   ] };
   const dueReminders = await db.query.reminder.findMany({
@@ -567,7 +563,7 @@ export async function pollDueReminders(input: {
         await advanceReminderNextRunAt(reminder, now);
         continue;
       }
-      const catchUp = latest && (reminder.capMicros !== null || now.getTime() - latest.getTime() <= grace) ? slots.pop() : undefined;
+      const catchUp = latest && now.getTime() - latest.getTime() <= grace ? slots.pop() : undefined;
       if (slots.length > 0) {
         const created = await db
           .insert(tables.reminderOccurrence)
@@ -624,8 +620,6 @@ export async function pollDueReminders(input: {
       // Stop leaving the occurrence pending at the limit so it cannot retry every tick indefinitely.
       const givenUp = await noteOccurrenceStartFailed(target.id, reason).catch(() => false);
       outcomes.push({ reminderId: target.reminderId, occurrenceId: target.id, outcome: givenUp ? "failed" : null, reason });
-      // A goal has only this one check. Ordinary tasks are left alone.
-      if (givenUp) await ensureGoalCheck(target.reminder.organizationId, target.reminderId);
     }
   }
   return { outcomes, missed };

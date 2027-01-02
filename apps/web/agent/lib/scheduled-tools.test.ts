@@ -4,7 +4,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { createRequire, registerHooks } from "node:module";
 import { after, test } from "node:test";
 import { createEventTrigger, db, LocalDirBlobStore, publishDoc, readDoc, readDocPdf, startGoal, tables, updateDoc, webConversationThreadId, webThreadId } from "@waka/db";
-import { dropTestUsers, makeTestMember, makeTestUser, MemoryBlobStore } from "@waka/db/testing";
+import { dropTestUsers, endGoalRuns, makeTestMember, makeTestUser, MemoryBlobStore, storedGoal } from "@waka/db/testing";
 import { eq } from "drizzle-orm";
 import { emptySessionView, foldEvents } from "eve/events";
 import type { ToolContext } from "eve/tools";
@@ -386,7 +386,8 @@ test("tool availability matrix covers internal Web, DM and channel chats, Slack 
   await createEventTrigger(owner, { kind: "slack_channel", name: "Orders", slackTeamId: connection.slackTeamId, slackChannelId: "CROOM" },
     { ...instruction, goal: { id: goal.id, match: { channel: ["CROOM"] } } });
   const checks: Context["session"]["auth"]["current"][] = [];
-  await dispatchDueReminders(async job => { checks.push(job.auth); }, goal.nextRunAt!, { reminderIds: [goal.id] });
+  await dispatchDueReminders(async job => { checks.push(job.auth); }, (await storedGoal(goal.id)).nextRunAt!, { goalIds: [goal.id] });
+  await endGoalRuns(goal.id);
   const send = async (_: string, { auth }: { auth: typeof checks[number] }) => { checks.push(auth); };
   await receiveSlackMessage((() => ({ send })) as unknown as Parameters<typeof receiveSlackMessage>[0], connection,
     { type: "message", channel: "CROOM", user: "ULISTENER", ts: "12.0", text: "Order" });

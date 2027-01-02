@@ -30,8 +30,8 @@ function slackAccessCacheKey(organizationId: string, teamId: string, memberId: s
 /** Recheck the restored goal's channels on the next message. Leave allows and sweep times alone. */
 export async function clearDeniedSlackWatches(goalId: string) {
   await db.execute(sql`
-    DELETE FROM chat_state_cache c USING event_source s, event_handler h
-    WHERE h."reminderId" = ${goalId} AND h."sourceId" = s.id AND s.kind = 'slack_channel'
+    DELETE FROM chat_state_cache c USING event_source s, event_handler h, reminder r
+    WHERE r."goalId" = ${goalId} AND h."reminderId" = r.id AND h."sourceId" = s.id AND s.kind = 'slack_channel'
       AND c.key_prefix = ${SLACK_EVENT_ACCESS_CACHE_PREFIX} AND c.value = ${JSON.stringify({ ok: false })}
       AND c.cache_key = concat_ws(':', s."organizationId", s."slackTeamId", s."ownerMemberId", s."slackChannelId")
   `).catch(() => console.warn("Could not clear cached Slack access after resuming a goal."));

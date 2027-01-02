@@ -4,6 +4,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { startGateway } from "../fake-gateway.mjs";
+import { insertGoal, setGoalStatus } from "../goals.mjs";
 import { test, waitFor } from "../harness.mjs";
 import { DEFAULT_WORKSPACE_MODEL_ID } from "../../../apps/web/lib/default-model.ts";
 
@@ -29,10 +30,8 @@ async function conversationFor(t, web, kind) {
   });
   if (!main) await t.query('INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
     [chat, team.id, "web", thread, "p2p", member]);
-  if (!main) await t.query(`INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,visibility,
-    kind,"localStart","contextMode","timeZone","updatedAt") VALUES ($1,$2,$3,$4,$5,$6,1250000,$7,'active','personal',
-    'once',date_trunc('minute',now()),'conversation','UTC',now())`,
-  [id, team.id, owner.userId, chat, "Regional data", kind, JSON.stringify({ doneWhen: kind, plan: [{ step: "Compare regions", done: false }], log: [] })]);
+  if (!main) await insertGoal(t, { id, teamId: team.id, userId: owner.userId, chatId: chat, title: "Regional data", instruction: kind, capMicros: 1_250_000,
+    board: { doneWhen: kind, plan: [{ step: "Compare regions", done: false }] } });
   const path = "/api/orgs/" + team.id + "/goals/" + id;
   const history = async (user = owner, status = 200) => {
     const url = web.url + "/eve/v1/web?conversation=" + encodeURIComponent(user === owner ? conversation : thread);
@@ -177,7 +176,7 @@ async function ended(t, g) {
     await t.query("UPDATE chat_state_cache SET expires_at=now()-interval '1 day' WHERE key_prefix='web' AND cache_key=$1", ["prompt:" + g.thread]);
   } else if (g.kind.includes("stop")) await g.change("stop");
   // The page's complete command pauses a goal. A finished check records completed.
-  else await t.query(`UPDATE reminder SET status='completed', "nextRunAt"=NULL WHERE id=$1`, [g.id]);
+  else await setGoalStatus(t, g.id, "completed");
   const h = await g.history();
   t.assert.equal(h.openCard, undefined, g.kind);
   t.assert.equal(await g.submit(), 409, g.kind);
@@ -315,7 +314,7 @@ test("web pending cards keep their controls after later messages and history rol
     await warmUp.close();
     await pending(t, web, goals);
   } finally {
-    if (goals.length) await t.query('UPDATE reminder SET status=\'cancelled\',"nextRunAt"=NULL WHERE id=ANY($1)', [goals.map(g => g.id)]);
+    for (const g of goals) await setGoalStatus(t, g.id, "stopped");
     await web?.stop();
     await gateway.stop();
   }

@@ -31,13 +31,14 @@ export default defineEval<typeof config>({
           await bounded(session.nextTurn(), title + " started", f.signal);
           const goalId = (await web.history()).goalId;
           if (!goalId) throw new Error("Missing goal " + title);
-          const status = (value: string) => f.sql("UPDATE reminder SET status=$1 WHERE id=$2", value, goalId);
+          const status = (value: string) => f.sql("UPDATE goal SET status=$1, \"pausedFor\"=$2 WHERE id=$3", value, value === "paused" ? "owner" : null, goalId);
           let minute = Math.floor(Date.now() / 60000) - 60;
-          const row = async () => (await f.sql('SELECT status, board, "nextRunAt" FROM reminder WHERE id=$1', goalId))[0];
+          const row = async () => (await f.sql(`SELECT status, board,
+            (SELECT MIN("nextRunAt") FROM reminder WHERE "goalId"=goal.id AND status='active') AS "nextRunAt" FROM goal WHERE id=$1`, goalId))[0];
           const wake = async () => {
             await until(title + " has its next check", async () => (await row()).nextRunAt, f.signal);
             const due = new Date(minute++ * 60000).toISOString();
-            await f.sql('UPDATE reminder SET "nextRunAt"=$1,"localStart"=$1 WHERE id=$2', due, goalId);
+            await f.sql(`UPDATE reminder SET "nextRunAt"=$1,"localStart"=$1 WHERE "goalId"=$2 AND status='active'`, due, goalId);
             const tick = () => bounded(f.t.target.dispatchSchedule("reminders"), title + " check", f.signal);
             // A stalled runner can time out one claim. The scheduler starts that check on its next tick.
             await tick().catch(tick);
@@ -124,7 +125,7 @@ export default defineEval<typeof config>({
         f.check(contains((await files.settled("command")).toolCalls.find(c => c.name === "ask_question")?.output, "eve__skill"), "a command loads its skill");
 
         // A question of a goal that no longer runs takes no answer.
-        for (const status of ["cancelled", "paused"]) {
+        for (const status of ["stopped", "paused"]) {
           const goal = await start("Question " + status);
           await goal.check(ask("How many orders?"), "Unused.");
           const before = (await goal.web.history()).messages.length;
@@ -354,20 +355,18 @@ export default defineEval<typeof config>({
         f.check(seen(await shell(theirs, look)), "a colleague's turn cannot read the owner's private files", [undefined, true]);
         await people();
         f.check((await shell(team.web, "cat drafts/mail.json; echo salary-19 > drafts/new.json")).includes("salary-19"), "the owner's private files come back");
-        // A check that asked before anyone joined has the owner's files, so a colleague's words end it and get their own turn. Another
-        // check can wait behind that question. It ends the same way, and the goal looks again soon even if its next check was days away.
+        // A check that asked before anyone joined has the owner's files, so a colleague's words end it and get their own turn. The
+        // goal then looks again soon even if its next check was days away.
         const errors = async () => [await team.times("hit an error"), (await f.sql(`SELECT 1 FROM reminder_occurrence o
-          JOIN message m ON m."turnId"=o."messageId" WHERE o."reminderId"=$1 AND m.status='failed'`, goalId)).length], none = await errors();
+          JOIN message m ON m."turnId"=o."messageId" JOIN reminder t ON t.id=o."reminderId" WHERE t."goalId"=$1 AND m.status='failed'`, goalId)).length], none = await errors();
         const question = async () => (await (await api(team.web, "goals/[goalId]", "GET", undefined, { goalId })).json()).goal.waitingFor;
         const withdrawn = (prompt: string) => prompt.lastIndexOf("End this check now") > prompt.lastIndexOf('"role":"user"');
-        const later = () => f.sql(`UPDATE reminder SET "nextRunAt"=now()+interval '5 days' WHERE id=$1`, goalId);
+        const later = () => f.sql(`UPDATE reminder SET status='active',"nextRunAt"=now()+interval '5 days' WHERE "goalId"=$1 AND kind='once'`, goalId);
         const next = async () => Date.parse(String((await team.row()).nextRunAt)) - Date.now();
         for (const words of ["The port sent this one", "Anna has the rest"]) {
           const old = await team.check(ask("Which file has the orders?"), "Unused."), reply = "Thank you: " + words, before = f.models.length;
           await later();
           const behind = words.includes("the rest");
-          if (behind) await team.wake();
-          if (behind) await later();
           await people(peer.memberId);
           f.check(await question(), "the goal's page shows the question: " + words, "Which file has the orders?");
           const files = words.includes("this one") ? [await file(theirs)] : [];
@@ -384,9 +383,9 @@ export default defineEval<typeof config>({
           };
           const answer = await theirs.send(words, { open: old.interactionId }, files);
           f.check(answer.text.includes(reply), "a colleague gets a reply although an old question is open: " + words);
-          for (const check of behind ? ["ended check", "check behind it"] : ["ended check"]) await team.settled(check);
+          await team.settled("ended check");
           const { toolCalls } = await team.settled(words), output = (name: string) => JSON.stringify(toolCalls.find(c => c.name === name)?.output);
-          f.check(f.models.slice(before, from).map(withdrawn), "the check ends without the colleague's words: " + words, behind ? [true, false, true] : [true]);
+          f.check(f.models.slice(before, from).map(withdrawn), "the check ends without the colleague's words: " + words, [true]);
           f.check([f.models[from]?.includes(words), !files.length || contains(output("read_file"), "Port,19"), seen(output("bash"))],
             "Setall reads the colleague's words and file, and nothing private: " + words, [true, true, [undefined, true]]);
           await team.replied(reply);
@@ -545,7 +544,7 @@ export default defineEval<typeof config>({
           await people();
         }
         // A colleague's message that waited until the goal paused or ended gets a word about it. A removed colleague gets none.
-        for (const [listed, status, word] of [[true, "paused", "This goal is paused"], [true, "cancelled", "This goal has ended"], [false, "paused", "This goal is paused"]] as const) {
+        for (const [listed, status, word] of [[true, "paused", "This goal is paused"], [true, "stopped", "This goal has ended"], [false, "paused", "This goal is paused"]] as const) {
           await people(peer.memberId);
           let queued;
           await midway(team.web, "Any news?", "No news.", async () => {
@@ -596,7 +595,7 @@ export default defineEval<typeof config>({
         f.check((await yes.stream).text.includes("Noted."), "the colleague's words get their own turn");
         await team.settled("words behind the card");
         // What the goal waits for arrives with no question open, so the colleague's turn brings the next check forward.
-        await f.sql(`UPDATE reminder SET "nextRunAt"=now()+interval '5 days' WHERE id=$1`, goalId);
+        await f.sql(`UPDATE reminder SET status='active',"nextRunAt"=now()+interval '5 days' WHERE "goalId"=$1 AND kind='once'`, goalId);
         const at0 = f.models.length, soon = new Date(Date.now() + 60_000).toISOString();
         f.script = (_, i) => i === at0 ? [{ toolName: "goal", input: { action: "check", at: soon } }] : "I will count it now.";
         await theirs.send("The last total is 19");

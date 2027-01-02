@@ -3,7 +3,7 @@ import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 
 import { ensureMainChat, jobPrefix, parseWebThreadId, WEB_HISTORY_LIMIT, webThreadId } from "./chat";
 import type { Database } from "./client";
-import { webConversationOf, WEB_STATE } from "./deletion";
+import { moveWebState } from "./deletion";
 import type { ObjectStore } from "./object-store";
 import * as tables from "./schema";
 
@@ -60,6 +60,7 @@ const AUTHORED = [
   [tables.docMemberAccess, tables.docMemberAccess.grantedByUserId, "grantedByUserId"],
   [tables.eventHandler, tables.eventHandler.createdByUserId, "createdByUserId"],
   [tables.eventSource, tables.eventSource.createdByUserId, "createdByUserId"],
+  [tables.goal, tables.goal.ownerUserId, "ownerUserId"],
   [tables.mcpServer, tables.mcpServer.createdByUserId, "createdByUserId"],
   [tables.message, tables.message.createdByUserId, "createdByUserId"],
   [tables.reminder, tables.reminder.createdByUserId, "createdByUserId"],
@@ -166,15 +167,10 @@ export async function mergeMember(
  * asked about the same team task: the target's own conversation stays. Their main chats become one.
  */
 async function moveConversations(tx: Database, from: string, to: string) {
-  const [old, next] = [webThreadId(from, ""), webThreadId(to, "")];
   // One sequence numbers the messages of all chats, so the two histories read in the order they were written.
   const lists = tables.chatStateLists, history = (memberId: string) => "msg-history:" + webThreadId(memberId);
   await tx.update(lists).set({ listKey: history(to) }).where(and(eq(lists.keyPrefix, "web"), eq(lists.listKey, history(from))));
-  for (const { table, key } of WEB_STATE) {
-    const moved = sql`replace(${key}, ${old}, ${next})`, chosen = sql`key_prefix = 'web' AND ${webConversationOf(key, from)} IS NOT NULL`;
-    await tx.execute(sql`UPDATE ${table} SET ${key} = ${moved} WHERE ${chosen} AND ${moved} NOT IN (SELECT ${key} FROM ${table} WHERE key_prefix = 'web')`);
-    await tx.execute(sql`DELETE FROM ${table} WHERE ${chosen}`);
-  }
+  await moveWebState(tx, from, to);
   const cache = tables.chatStateCache;
   const kept = tx.select({ id: cache.cacheKey }).from(cache).where(eq(cache.keyPrefix, jobPrefix(to)));
   await tx.update(cache).set({ keyPrefix: jobPrefix(to) }).where(and(eq(cache.keyPrefix, jobPrefix(from)), notInArray(cache.cacheKey, kept)));

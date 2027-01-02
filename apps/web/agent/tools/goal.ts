@@ -15,10 +15,10 @@ import { RefusedDelivery, SlackRateLimited } from "../lib/final-reply";
 import { requireSlackWatchAccess } from "../lib/slack-goal-access";
 import { clearDeniedSlackWatches } from "../lib/slack-event-access";
 import { hasSlackReview } from "../lib/slack-external-review";
-import { turnChatAudience } from "../lib/chat-audience";
+import { turnChatAudience, goalRoom } from "../lib/chat-audience";
 import { connectorFingerprint } from "../lib/connector-batch";
 import { goalWatches, planWatch, stopWatch, watchInput, watchMatchError } from "../lib/goal-events";
-import { askInTeams, channelNotice, goalAccounts, goalActor, goalCardLocale, goalRoom, goalUrl, goalView, notifyWebGoal, postGoalPaused, postGoalReply } from "../lib/goals";
+import { askInTeams, channelNotice, goalAccounts, goalActor, goalCardLocale, goalUrl, goalView, notifyWebGoal, postGoalPaused, postGoalReply } from "../lib/goals";
 import { claimReview, reviewedApproval } from "../lib/reviewed-change";
 import { dispatchDueReminders } from "../lib/scheduled-run";
 import { sessionIdentity } from "../lib/identity";
@@ -75,9 +75,9 @@ const goalPath = (actor: GoalActor, id: string) => actor.postTo ? goalUrl(actor.
 
 async function unfinished(actor: GoalActor) {
   const room = goalRoom(actor.postTo);
-  return (await listOwnGoals(actor)).filter(row => ["active", "paused"].includes(row.status) && (!room || goalRoom(row.board?.postTo) === room))
+  return (await listOwnGoals(actor)).filter(row => ["active", "paused"].includes(row.status) && (!room || goalRoom(row.postTo) === room))
     .map(({ id, title, status, board }) => ({ title, status, path: goalPath(actor, id),
-      ...(actor.postTo && { progress: board?.progress, waitingFor: board?.approval ?? board?.waitingFor }) }));
+      ...(actor.postTo && { progress: board.progress, waitingFor: board.approval ?? board.waitingFor }) }));
 }
 
 async function availableAccounts(actor: GoalActor, service: string) {
@@ -129,16 +129,16 @@ async function review(actor: GoalActor, raw: unknown) {
   if (input.action === "start" && actor.app === "web" && rows.length) throw new Error("Start a new conversation for another goal.");
   const existing = rows.find(row => ["active", "paused"].includes(row.status));
   if (input.action === "authorize") {
-    if (!existing || existing.status !== "active" || existing.createdByUserId !== actor.userId) throw new Error("Only the creator can add an account.");
+    if (!existing || existing.status !== "active" || existing.ownerUserId !== actor.userId) throw new Error("Only the creator can add an account.");
     const account = await selectedAccount(actor, input.connectionId);
     const grant = connectorFingerprint(null, account);
     const locale = await goalCardLocale(actor.userId, existing.title);
-    const prompt = [addAccount[locale], ...await channelNotice(actor, locale, existing.board?.postTo), existing.title, accountLine(account, await cardIsShared(actor))].join("\n");
+    const prompt = [addAccount[locale], ...await channelNotice(actor, locale, existing.postTo), existing.title, accountLine(account, await cardIsShared(actor))].join("\n");
     return { actor, prompt, grant, pin: JSON.stringify([actor, existing.id, grant, prompt]) };
   }
   if (actor.wakeId) throw new Error("Only a person can authorize a goal or cap.");
   if (input.action === "start" && existing) throw new Error("Read the current goal before starting another.");
-  if (input.action === "cap" && (!existing || (existing.createdByUserId !== actor.userId && !await db.query.member.findFirst({
+  if (input.action === "cap" && (!existing || (existing.ownerUserId !== actor.userId && !await db.query.member.findFirst({
     where: { id: actor.memberId, organizationId: actor.organizationId, userId: actor.userId, role: "admin" }, columns: { id: true },
   })))) throw new Error("Only the creator or a team admin can change the cap.");
   const locale = await goalCardLocale(actor.userId,
@@ -175,7 +175,7 @@ async function startWebCheck(ctx: ToolContext, threadId: string, id: string) {
     const { default: web } = await import("../channels/web");
     const channel = ctx.to(web, { threadId });
     await dispatchDueReminders(({ title, auth, text, occurrenceId }) =>
-      channel.send(text, { title, auth, turnPolicy: "queue", idempotencyKey: occurrenceId }), new Date(), { reminderIds: [id] });
+      channel.send(text, { title, auth, turnPolicy: "queue", idempotencyKey: occurrenceId }), new Date(), { goalIds: [id] });
   } catch (error) {
     const errorType = error instanceof Error ? error.constructor.name : "Unknown";
     console.warn("Could not start the first web goal check immediately.", { errorType });
@@ -239,11 +239,12 @@ export const goal = defineTool({
       return { error: "Open the goal page to do this.", goals };
     }
     const rows = await listGoals(actor);
-    const current = rows.find(row => ["active", "paused"].includes(row.status));
+    // A run still saves what it found after its owner marked the goal complete.
+    const current = rows.find(row => ["active", "paused"].includes(row.status) || row.id === actor.wakeId);
     if (input.action === "read") {
       const row = current ?? rows[0];
       if (!row) return { status: "none" };
-      const mine = row.createdByUserId === actor.userId;
+      const mine = row.ownerUserId === actor.userId;
       return { ...await goalView(row), mine, ...(mine && { watches: await goalWatches(actor.organizationId, row.id) }) };
     }
     if (input.action === "watch") {
@@ -291,7 +292,7 @@ export const goal = defineTool({
     if (input.action === "finish" && actor.app === "slack" && await hasSlackReview(ctx.session, ctx.session.turn.id)) {
       throw new Error("Cannot post a goal result while this reply requires review.");
     }
-    if (input.action === "resume" && actor.app === "slack" && !actor.wakeId && current.status === "paused" && current.createdByUserId === actor.userId) {
+    if (input.action === "resume" && actor.app === "slack" && !actor.wakeId && current.status === "paused" && current.ownerUserId === actor.userId) {
       await requireSlackWatchAccess(actor.organizationId, actor.memberId, current.id);
     }
     const changed = await changeGoal(actor, current.id, input, syncSubscription);
@@ -319,7 +320,7 @@ export const goal = defineTool({
     if (input.action === "pause" && actor.wakeId) await postGoalPaused(current.id, "asked");
     if (actor.app === "web") {
       if (changed.startedWaiting) await notifyWebGoal(current.id, "waiting");
-      if (input.action === "update" && changed.board?.waitingFor) await askInTeams(current.id);
+      if (input.action === "update" && changed.board.waitingFor) await askInTeams(current.id);
     }
     return goalView(changed);
   },

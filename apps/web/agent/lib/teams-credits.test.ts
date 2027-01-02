@@ -136,7 +136,7 @@ test("the model speaks of credits everywhere, and only in Teams it never names U
 
 test("a goal started in Teams follows the rules for Teams although it works in web chat, and other goals do not", t => {
   billing(t);
-  const board = { plan: [], progress: "", log: [] } as unknown as Parameters<typeof currentBoard>[0] & object;
+  const board = { plan: [], log: [] };
   const start = { teamsConnectionId: "c", teamsTenantId: "t", teamsUserId: "u", teamsAadObjectId: "o" };
   const places = [
     { ...start, teamsConversationId: "dm", teamsConversationType: "personal", teamsReplyToId: "" },
@@ -145,9 +145,9 @@ test("a goal started in Teams follows the rules for Teams although it works in w
   for (const place of places) {
     const postTo = teamsDestination(place)?.channelId;
     assert.ok(postTo);
-    assert.match(currentBoard({ ...board, postTo })?.shownInTeams ?? "", /waitingFor and result are shown there.*Never ask anyone to pay.*US\$1 is 400 credits/);
+    assert.match(currentBoard({ board, postTo }).shownInTeams ?? "", /waitingFor and result are shown there.*Never ask anyone to pay.*US\$1 is 400 credits/);
   }
-  assert.equal(currentBoard(board)?.shownInTeams, undefined);
+  assert.equal(currentBoard({ board, postTo: null }).shownInTeams, undefined);
 });
 
 test("a single lookup keeps a price that ends what it asks for", t => {
