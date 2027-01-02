@@ -55,10 +55,11 @@ test("a private web goal approves one webhook watch and finishes only on shipmen
     t.assert.match(watch, /X-Waka-Event-Id/);
     t.assert.match(watch, /A-7/);
     t.assert.match(watch, /order\.shipped/);
-    const handlers = () => t.query('SELECT "reminderId" FROM event_handler WHERE "organizationId"=$1', [team.id]);
+    // A watch is a task of its own in the goal.
+    const handlers = () => t.query('SELECT r."goalId", r.kind FROM event_handler h JOIN reminder r ON r.id=h."reminderId" WHERE h."organizationId"=$1', [team.id]);
     t.assert.deepEqual(await handlers(), []);
     await approveWatch(owner);
-    t.assert.deepEqual(await handlers(), [{ reminderId: goalId }]);
+    t.assert.deepEqual(await handlers(), [{ goalId, kind: "event" }]);
     const after = await history(owner);
     t.assert.doesNotMatch(JSON.stringify(after), /webhook-setup/);
     t.assert.equal(after.messages.filter(message => message.parts[0]?.text?.includes("X-Waka-Event-Id")).length, 1);
@@ -73,7 +74,7 @@ test("a private web goal approves one webhook watch and finishes only on shipmen
       } });
       t.assert.equal(response.status, 202);
     };
-    const checks = () => t.query('SELECT status FROM reminder_occurrence WHERE "reminderId"=$1', [goalId]);
+    const checks = () => t.query('SELECT o.status FROM reminder_occurrence o JOIN reminder r ON r.id=o."reminderId" WHERE r."goalId"=$1', [goalId]);
     await post("order.paid");
     t.assert.deepEqual(await checks(), []);
     t.assert.deepEqual(await t.query('SELECT id FROM event_handler_run WHERE "organizationId"=$1', [team.id]), []);
@@ -81,7 +82,7 @@ test("a private web goal approves one webhook watch and finishes only on shipmen
     await post("order.shipped");
     await waitFor(async () => (await checks())[0]?.status === "executed", { message: "shipment check" });
     t.assert.equal((await checks()).length, 1);
-    t.assert.deepEqual(await t.query("SELECT status, board->>'result' AS result FROM reminder WHERE id=$1", [goalId]),
+    t.assert.deepEqual(await t.query("SELECT status, board->>'result' AS result FROM goal WHERE id=$1", [goalId]),
       [{ status: "completed", result: "Order A-7 shipped." }]);
     await waitFor(async () => (await history(owner)).messages.some(message => message.parts[0]?.text === "Order A-7 shipped."),
       { message: "shipment result in the goal conversation" });
@@ -123,27 +124,31 @@ test("web goal: a colleague opens the owner's file, brings the one a check asks 
     t.assert.ok(goalId);
     const path = "/api/orgs/" + team.id + "/goals/" + goalId;
     const people = memberIds => t.api(owner, path, { method: "PATCH", body: { action: "people", memberIds } });
-    const read = async () => (await t.query('SELECT "capMicros", board FROM reminder WHERE id=$1', [goalId]))[0];
+    const read = async () => (await t.query('SELECT "capMicros", board FROM goal WHERE id=$1', [goalId]))[0];
     await people([member.id]);
     share((await t.api(peer, path)).goal.conversation);
     // The owner is away. The colleague opens the earlier file under their own account and brings what the check asks for.
     const { url: link } = (await history(peer)).messages.flatMap(message => message.parts).find(part => part.type === "file");
     t.assert.equal(await download(peer, link), "site,total\nPort,11");
     t.assert.equal(await download(peer, contract.url), 404);
+    // One task runs once for the same minute, so each check of this test gets an earlier one.
+    let ago = 0;
+    const due = () => t.query(`UPDATE reminder SET status='active', "nextRunAt"=slot.at, "localStart"=slot.at
+      FROM (SELECT date_trunc('minute', now()) - $2 * interval '1 minute' AS at) AS slot WHERE "goalId"=$1 AND kind='once'`, [goalId, ago++]);
     const check = async () => {
-      await t.query(`UPDATE reminder SET "nextRunAt"=date_trunc('minute', now()), "localStart"=date_trunc('minute', now()) WHERE id=$1`, [goalId]);
+      await due();
       t.assert.equal((await fetch(eve.url + "/eve/v1/dev/schedules/reminders", { method: "POST" })).status, 200);
       await waitFor(async () => (await history(peer)).messages.at(-1)?.parts[0].text.includes("Where is the missing list?"), { message: "question of the check" });
     };
     // An answer that lets the check finish the goal was worked on. Only here the goal goes on after it.
-    const [{ board }] = await t.query("SELECT board FROM reminder WHERE id=$1", [goalId]);
+    const [{ board }] = await t.query("SELECT board FROM goal WHERE id=$1", [goalId]);
     await check();
     t.assert.match((await history(peer)).messages.at(-1).parts[0].text, /list\?\\\n• Port\\\n• Harbor/, "each line of the question stays a line");
     const last = await send(peer, "#e2e goal-finish");
-    t.assert.deepEqual(await t.query("SELECT status, board->>'result' AS result FROM reminder WHERE id=$1", [goalId]), [{ status: "completed", result: "The list is complete." }]);
+    t.assert.deepEqual(await t.query("SELECT status, board->>'result' AS result FROM goal WHERE id=$1", [goalId]), [{ status: "completed", result: "The list is complete." }]);
     t.assert.doesNotMatch(last, /did not work on/);
-    await t.query(`DELETE FROM reminder_occurrence WHERE "reminderId"=$1`, [goalId]);
-    await t.query(`UPDATE reminder SET status='active', board=$2 WHERE id=$1`, [goalId, JSON.stringify(board)]);
+    await t.query(`DELETE FROM reminder_occurrence WHERE "reminderId" IN (SELECT id FROM reminder WHERE "goalId"=$1)`, [goalId]);
+    await t.query(`UPDATE goal SET status='active', board=$2 WHERE id=$1`, [goalId, JSON.stringify(board)]);
     await check();
     const brought = await send(peer, "#e2e missing list", undefined, 200, [await upload(peer, 19)]);
     t.assert.ok(brought.includes("The list says Port,19, from a colleague"), brought);
@@ -187,40 +192,48 @@ test("web goal: a colleague opens the owner's file, brings the one a check asks 
     t.assert.ok((await history(peer)).messages.length);
     t.assert.equal(await download(peer, link), "site,total\nPort,11");
 
-    // The colleague takes the goal over. The old conversation and its files stay open to both, the new one is the new owner's alone.
+    // The colleague takes the goal over. It moves to an address of theirs with its history and files, which both still read.
     const change = (user, body) => t.api(user, path, { method: "PATCH", body });
+    const talk = (await history(peer)).messages;
     await change(owner, { action: "offer", memberId: member.id });
-    const { goalId: taken } = await change(peer, { action: "accept" });
-    for (const user of [owner, peer]) {
-      t.assert.ok((await history(user)).messages.length);
-      for (const file of [link, theirs.parts[0].url]) t.assert.match(await download(user, file), /^site,total/);
-    }
-    for (const user of [owner, outsider]) t.assert.equal(await opens(user, "/api/orgs/" + team.id + "/goals/" + taken), 404);
-    const address = (await t.query('SELECT c."channelId" FROM chat c JOIN reminder r ON r."chatId"=c.id WHERE r.id=$1', [taken]))[0].channelId;
+    await change(peer, { action: "accept" });
+    const address = (await t.query('SELECT c."channelId" FROM chat c JOIN goal g ON g."chatId"=c.id WHERE g.id=$1', [goalId]))[0].channelId;
     const readAt = (user, at) => fetch(url + "?conversation=" + encodeURIComponent(at), { headers: { cookie: user.cookie } });
-    t.assert.equal((await readAt(owner, address)).status, 404);
-    // The first check runs as the new owner in the new conversation, which starts empty.
-    await t.query(`UPDATE reminder SET "nextRunAt"=date_trunc('minute', now()), "localStart"=date_trunc('minute', now()) WHERE id=$1`, [taken]);
+    const messagesAt = async (user, at) => (await (await readAt(user, at)).json()).messages;
+    const short = address.split(":").at(-1);
+    for (const [user, at] of [[peer, short], [owner, address]]) {
+      const moved = (await messagesAt(user, at)).filter(message => talk.some(({ id }) => id === message.id));
+      t.assert.equal(moved.length, talk.length, "the whole conversation is still there");
+      for (const message of moved) for (const part of message.parts) if (part.type === "file") t.assert.match(await download(user, part.url), /^site,total/);
+      t.assert.equal(await opens(user, path), 200);
+    }
+    t.assert.equal(await opens(outsider, path), 404);
+    t.assert.equal((await readAt(outsider, address)).status, 404);
+    t.assert.equal((await t.request(path, { method: "PATCH", cookie: owner.cookie, body: { action: "stop" } })).status, 404, "the old owner only reads");
+    // The first check runs as the new owner, in a new AI session and the same conversation.
+    const length = (await messagesAt(peer, short)).length;
+    await due();
     t.assert.equal((await fetch(eve.url + "/eve/v1/dev/schedules/reminders", { method: "POST" })).status, 200);
-    const mine = async () => (await (await readAt(peer, address.split(":").at(-1))).json()).messages;
-    await waitFor(async () => (await mine()).length === 1, { message: "the reply of the first check" });
-    t.assert.equal((await read()).board.log.at(-1).text, "Sam handed this goal over to Robin.");
+    await waitFor(async () => (await messagesAt(peer, short)).length > length, { message: "the reply of the first check" });
+    t.assert.ok((await read()).board.log.some(({ text }) => text === "Sam handed this goal over to Robin."));
 
-    // The new owner leaves the team. Its admin reads that private conversation, writes nothing there and takes the goal over.
-    const opened = async user => { const res = await readAt(user, address); return res.ok ? (await res.json()).messages.length : res.status; };
-    t.assert.equal(await opened(owner), 404);
+    // The new owner leaves the team. An admin who is not in the goal reads it, writes nothing there and takes it over.
+    await change(peer, { action: "people", memberIds: [] });
+    const status = async user => (await readAt(user, address)).status;
+    t.assert.equal(await status(owner), 404);
     await t.api(owner, "/api/auth/organization/remove-member", { method: "POST", body: { memberIdOrEmail: member.id, organizationId: team.id } });
-    t.assert.deepEqual([await opened(owner), await opened(outsider), await opened(peer)], [1, 404, 401]);
+    t.assert.deepEqual([await status(owner), await status(outsider), await status(peer)], [200, 404, 401]);
     const words = await fetch(url, { method: "POST", headers: { cookie: owner.cookie, "content-type": "application/json" },
       body: JSON.stringify({ id: address, messages: [{ id: randomUUID(), role: "user", parts: [{ type: "text", text: "Go on" }] }] }) });
     t.assert.equal(words.status, 409);
-    const { goalId: own } = await t.api(owner, "/api/orgs/" + team.id + "/goals/" + taken, { method: "PATCH", body: { action: "accept" } });
-    const { goal } = await t.api(owner, "/api/orgs/" + team.id + "/goals/" + own);
-    t.assert.deepEqual([goal.log[0].text, goal.earlier], ["Sam took this goal over after Robin left the team.", taken]);
-    t.assert.deepEqual([await opened(owner), await opened(outsider)], [1, 404]);
+    await change(owner, { action: "accept" });
+    const { goal } = await t.api(owner, path);
+    t.assert.deepEqual([goal.id, goal.log[0].text], [goalId, "Sam took this goal over after Robin left the team."]);
+    t.assert.ok((await messagesAt(owner, goal.conversation)).length >= length);
+    t.assert.equal(await opens(outsider, path), 404);
   } finally {
     // Tests share a database. A later one that runs the scheduler would also run a goal that is still active.
-    await t.query(`UPDATE reminder SET status='cancelled', "nextRunAt"=NULL WHERE "organizationId"=$1`, [team.id]);
+    await t.query(`UPDATE goal SET status='stopped', "pausedFor"=NULL WHERE "organizationId"=$1`, [team.id]);
     await eve.stop();
   }
 });

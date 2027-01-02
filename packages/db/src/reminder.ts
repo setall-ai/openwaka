@@ -53,8 +53,7 @@ export type ReminderContextMode = "conversation" | "task";
  * The mode a run uses. An ordinary team task always runs as task. A personal task without a stored mode (created before the
  * choice existed) continues its conversation.
  */
-export function effectiveContextMode(row: { visibility: string; contextMode: string | null; capMicros?: bigint | null }): ReminderContextMode {
-  if (row.capMicros != null) return "conversation";
+export function effectiveContextMode(row: { visibility: string; contextMode: string | null }): ReminderContextMode {
   if (row.visibility === "org") return "task";
   return row.contextMode === "task" ? "task" : "conversation";
 }
@@ -164,7 +163,7 @@ export async function editReminder(
         ...(patch.aisaBudgetMicros !== undefined ? { aisaBudgetMicros: patch.aisaBudgetMicros } : {}),
         ...(columns ?? {}),
         status,
-        ...(existing.capMicros === null && existing.executionMode === "turn" &&
+        ...(existing.executionMode === "turn" &&
           (patch.status !== undefined || status !== existing.status) && {
             board: status === "paused" && automaticPause ? taskPauseBoard(automaticPause) : null,
           }),
@@ -187,7 +186,7 @@ export async function cancelReminder(
       nextRunAt: null,
       scheduleVersion: sql`${tables.reminder.scheduleVersion} + 1`,
     }).where(eq(tables.reminder.id, reminderId)).returning().then(([row]) => requireRow(row));
-    if (row.createdByUserId && row.capMicros === null && row.executionMode === "turn") {
+    if (row.createdByUserId && row.executionMode === "turn") {
       // A discussion has a durable chat row even when its history expired or its first delivery failed.
       // Both lookups use existing unique indexes. Never scan web state for a task without a discussion.
       const [owner] = await tx.execute<{ id: string }>(sql`
@@ -283,7 +282,7 @@ export async function skipPendingOccurrence(occurrenceId: string) {
  */
 export async function completeOnceIfThisSlot(tx: Database, reminderId: string, scheduledAt: Date) {
   const reminder = await tx.query.reminder.findFirst({ where: { id: reminderId } }).then((row) => row ?? null);
-  if (!reminder || reminder.status !== "active" || reminder.capMicros !== null) return;
+  if (!reminder || reminder.status !== "active") return;
   const at = onceInstant(reminder);
   if (!at || at.getTime() !== scheduledAt.getTime()) return;
   await tx

@@ -166,7 +166,7 @@ const utcDay = (now: Date) => Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 
  * counting the shared user anchor (not each step or data chunk) as one turn. Never infer a task by time.
  * `turnId` is null for a check that ran before any turn, so it counts as no request and no run.
  *
- * Scheduled tasks and event handlers follow the same rules. A goal's handler wakes its reminder, which has the charge.
+ * Scheduled tasks and event handlers follow the same rules. All tasks of a goal count as the goal.
  * Event runs start before their charges, so older ones are left out. The week covers a run that waited for an approval.
  * A person asks for each Google comment run, so those stay in their web chat.
  */
@@ -189,7 +189,11 @@ function readableCharges(actor: OrgActor, from: Date, now: Date, admin: boolean,
       JOIN chat c ON c.id = m."chatId" AND c."organizationId" = m."organizationId"
       LEFT JOIN reminder_occurrence direct ON direct."messageId" = m.id
       LEFT JOIN reminder_occurrence run ON run."messageId" = ${trigger}
-      LEFT JOIN reminder r ON r.id = COALESCE(direct."reminderId", run."reminderId") AND r."organizationId" = m."organizationId"
+      LEFT JOIN (
+        SELECT t.id AS run_of, t."organizationId", COALESCE(g.id, t.id) AS id, COALESCE(g.visibility, t.visibility) AS visibility,
+          COALESCE(g."ownerUserId", t."createdByUserId") AS "createdByUserId"
+        FROM reminder t LEFT JOIN goal g ON g.id = t."goalId"
+      ) r ON r.run_of = COALESCE(direct."reminderId", run."reminderId") AND r."organizationId" = m."organizationId"
         ${admin ? sql`` : sql`AND r."createdByUserId" = ${actor.userId}`}
       LEFT JOIN (
         SELECT event."turnMessageId", handler.id, handler.visibility, handler."createdByUserId"
@@ -235,11 +239,12 @@ async function aggregateUsage(
       FROM charges
       GROUP BY GROUPING SETS ((), (day), (channel), (model), (task, visibility) ${admin ? sql`, (author)` : sql``})
     )
-    SELECT g.kind, g.day::text, g.channel, g.model, r.id AS "reminderId", h.id AS "handlerId", g.visibility,
-      COALESCE(r.title, h.title) AS title, g."userId",
+    SELECT g.kind, g.day::text, g.channel, g.model, COALESCE(o.id, r.id) AS "reminderId", h.id AS "handlerId", g.visibility,
+      COALESCE(o.title, r.title, h.title) AS title, g."userId",
       ${admin ? sql`u.name, u.email` : sql`NULL AS name, NULL AS email`},
       g.total::text AS "totalMicros", g."turnCount", g."scheduledRuns", g."activeDays"
     FROM grouped g
+    LEFT JOIN goal o ON o.id = g.task AND o."organizationId" = ${actor.organizationId}
     LEFT JOIN reminder r ON r.id = g.task AND r."organizationId" = ${actor.organizationId}
     LEFT JOIN event_handler h ON h.id = g.task AND h."organizationId" = ${actor.organizationId}
     ${admin ? sql`LEFT JOIN "user" u ON u.id = g."userId"` : sql``}
@@ -292,9 +297,10 @@ async function readRecentActivity(actor: OrgActor, charges: SQL, sharedRoom: boo
         ORDER BY last DESC, total DESC, "chatId", task LIMIT ${RECENT_ACTIVITY}
       )
       SELECT to_char(a.last, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS at, c.platform, c."channelId", c."chatType", a.mine, a.visibility,
-        a.task, COALESCE(r.title, h.title) AS title, r."executionMode", a.total::text AS "totalMicros", a."turnCount"
+        a.task, COALESCE(o.title, r.title, h.title) AS title, CASE WHEN o.id IS NOT NULL THEN 'goal' ELSE r."executionMode" END AS "executionMode", a.total::text AS "totalMicros", a."turnCount"
       FROM recent a
       JOIN chat c ON c.id = a."chatId"
+      LEFT JOIN goal o ON o.id = a.task
       LEFT JOIN reminder r ON r.id = a.task
       LEFT JOIN event_handler h ON h.id = a.task
       ORDER BY a.last DESC, a.total DESC, a."chatId", a.task
@@ -306,7 +312,7 @@ async function readRecentActivity(actor: OrgActor, charges: SQL, sharedRoom: boo
     const spend = { at, channel: platform, chatType, totalMicros, turnCount } as const;
     if (visibility) {
       // An event handler has no execution mode and no page of its own.
-      const href = task && executionMode === "turn" ? `/reminders/${encodeURIComponent(task)}` : null;
+      const href = task && executionMode === "goal" ? `/goals/${encodeURIComponent(task)}` : task && executionMode === "turn" ? `/reminders/${encodeURIComponent(task)}` : null;
       return { ...spend, kind: "task", private: !task, title, href };
     }
     if (channelId === TASK_SUMMARY_CHARGE_CHANNEL) return { ...spend, kind: "summary", channel: "task_summary", private: false, title: null, href: "/reminders" };

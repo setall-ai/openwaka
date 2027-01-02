@@ -4,6 +4,7 @@ import { createHmac, randomUUID } from "node:crypto";
 
 import { visitorPage } from "../analytics-page.mjs";
 import { startFakeSlack } from "../fake-slack.mjs";
+import { insertGoal } from "../goals.mjs";
 import { test, waitFor } from "../harness.mjs";
 
 const PHONE = { width: 390, height: 844 };
@@ -139,10 +140,9 @@ test("activity: what waits links to where it is handled and stays in the history
     const [member] = await t.query('SELECT id FROM member WHERE "organizationId"=$1 AND "userId"=$2', [team.id, ada.userId]);
     const [goalChat, goal] = [randomUUID(), randomUUID()];
     await t.query(`INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,'slack','CSALES:1700000000.000001','group',$3)`, [goalChat, team.id, member.id]);
-    await t.query(`INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,kind,"localStart","contextMode","timeZone","updatedAt")
-      VALUES ($1,$2,$3,$4,'Book ten customer interviews','Ten interviews.',1250000,$5,'active',now()+interval '20 hours','org','once',date_trunc('minute',now()),'conversation','UTC',now())`,
-    [goal, team.id, ada.userId, goalChat, JSON.stringify({ doneWhen: "Ten interviews are booked.", plan: [{ step: "Follow up", done: false }], log: [],
-      waitingFor: "Three people want to talk next week. Should I book Tuesday or Thursday?", waitingSince: ago(45) })]);
+    await insertGoal(t, { id: goal, teamId: team.id, userId: ada.userId, chatId: goalChat, title: "Book ten customer interviews", instruction: "Ten interviews.", capMicros: 1_250_000,
+      next: new Date(Date.now() + 20 * 3_600_000), visibility: "org", board: { doneWhen: "Ten interviews are booked.", plan: [{ step: "Follow up", done: false }],
+        waitingFor: "Three people want to talk next week. Should I book Tuesday or Thursday?", waitingSince: ago(45) } });
     const report = await run("Weekly sales report", 30, { turn: { status: "failed", error: "approval_required" } });
     await run("Daily inbox summary", 60 * 26, { turn: { status: "failed", error: "model_failed" } });
     await run("Invoices that went out", 20, { turn: { status: "done", outcome: "completed" }, room: "CSALES" });

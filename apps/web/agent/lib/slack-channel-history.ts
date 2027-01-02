@@ -425,7 +425,7 @@ async function loadHistory(source: Source, options: HistoryOptions, exact?: {
     if (result.error) {
       const retry = retryRead(result.error, result.retryAfterSeconds);
       // Keep an earlier or already queued check, even if the model never calls goal.check.
-      await scheduleGoalCheck(orgId, goalId, new Date(Date.now() + retry.retryAfterSeconds * 1000), true, true);
+      await scheduleGoalCheck(orgId, goalId, new Date(Date.now() + retry.retryAfterSeconds * 1000));
       return { error: result.error, retryAfterSeconds: retry.retryAfterSeconds, retry: { channel: source.channelId, threadTs, messageTs },
         message: retry.message + " Do not postpone the next goal check. Retry these exact identifiers then." };
     }
@@ -560,7 +560,7 @@ export async function readSlackChannelHistory(
     if (messageTs) {
       const attrs = current?.attributes;
       if (!threadTs || target.messageTs || !isGoalWake(current) || typeof attrs?.goalId !== "string" ||
-          attrs.scheduledReminderId !== attrs.goalId || attrs.orgId !== source.orgId || !source.orgId) {
+          attrs.orgId !== source.orgId || !source.orgId) {
         return { error: "Only a goal check can read a watched Slack message by messageTs." };
       }
       const allowed = attrs.scheduledTrigger === "schedule"

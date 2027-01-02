@@ -215,8 +215,8 @@ export const questionHash = (question: string) => digest(question);
 
 /** The question on the card of a goal, while its board still asks the same. */
 async function askedOnBoard({ id, asked }: NonNullable<Ticket["goal"]>) {
-  const goal = asked && await db.query.reminder.findFirst({ where: { id }, columns: { board: true } });
-  const question = goal ? goal.board?.waitingFor : undefined;
+  const goal = asked && await db.query.goal.findFirst({ where: { id }, columns: { board: true } });
+  const question = goal ? goal.board.waitingFor : undefined;
   return question && questionHash(question) === asked ? question : undefined;
 }
 

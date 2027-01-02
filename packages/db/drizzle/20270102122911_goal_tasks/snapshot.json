@@ -1,0 +1,983 @@
+{
+  "type": "diff",
+  "version": "10",
+  "dialect": "postgres",
+  "id": "9bccdaf1-fb7d-4f01-8c00-b641d33160b9",
+  "prevIds": [
+    "25e3a6af-ba1c-4464-ab33-502f95922c2c"
+  ],
+  "footprints": [
+    {
+      "statementType": "create_table",
+      "statementTarget": [
+        "table",
+        "public",
+        "goal"
+      ],
+      "writes": [
+        "s|tbl|public.goal",
+        "n|tbl|public.goal",
+        "e|tbl|public.goal",
+        "n|rel|public.goal",
+        "n|type|public.goal",
+        "n|rel|public.goal_pkey"
+      ],
+      "reads": [
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "activity_item",
+        "goalId"
+      ],
+      "writes": [
+        "s|col|public.activity_item.goalId",
+        "n|col|public.activity_item.goalId",
+        "e|col|public.activity_item.goalId"
+      ],
+      "reads": [
+        "n|tbl|public.activity_item",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "add_column",
+      "statementTarget": [
+        "column",
+        "public",
+        "reminder",
+        "goalId"
+      ],
+      "writes": [
+        "s|col|public.reminder.goalId",
+        "n|col|public.reminder.goalId",
+        "e|col|public.reminder.goalId"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "goal",
+        "goal_org_id_key"
+      ],
+      "writes": [
+        "s|idx|public.goal_org_id_key",
+        "n|idx|public.goal_org_id_key",
+        "e|idx|public.goal_org_id_key",
+        "n|rel|public.goal_org_id_key"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|col|public.goal.organizationId",
+        "n|col|public.goal.id"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "goal",
+        "goal_unfinished_key"
+      ],
+      "writes": [
+        "s|idx|public.goal_unfinished_key",
+        "n|idx|public.goal_unfinished_key",
+        "e|idx|public.goal_unfinished_key",
+        "n|rel|public.goal_unfinished_key"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|col|public.goal.chatId"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "goal",
+        "goal_chatId_idx"
+      ],
+      "writes": [
+        "s|idx|public.goal_chatId_idx",
+        "n|idx|public.goal_chatId_idx",
+        "e|idx|public.goal_chatId_idx",
+        "n|rel|public.goal_chatId_idx"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|col|public.goal.chatId"
+      ]
+    },
+    {
+      "statementType": "create_index",
+      "statementTarget": [
+        "index",
+        "public",
+        "reminder",
+        "reminder_goalId_idx"
+      ],
+      "writes": [
+        "s|idx|public.reminder_goalId_idx",
+        "n|idx|public.reminder_goalId_idx",
+        "e|idx|public.reminder_goalId_idx",
+        "n|rel|public.reminder_goalId_idx"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public",
+        "n|col|public.reminder.goalId"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "activity_item"
+      ],
+      "writes": [
+        "s|fk|public.activity_item.activity_item_goal_fkey",
+        "n|fk|public.activity_item.activity_item_goal_fkey",
+        "e|fk|public.activity_item.activity_item_goal_fkey",
+        "n|con|public.activity_item.activity_item_goal_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.activity_item",
+        "n|sch|public",
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|col|public.activity_item.organizationId",
+        "n|col|public.activity_item.goalId",
+        "n|col|public.goal.organizationId",
+        "n|col|public.goal.id",
+        "e|uniqueness|public.goal.id.organizationId"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "goal"
+      ],
+      "writes": [
+        "s|fk|public.goal.goal_organizationId_organization_id_fkey",
+        "n|fk|public.goal.goal_organizationId_organization_id_fkey",
+        "e|fk|public.goal.goal_organizationId_organization_id_fkey",
+        "n|con|public.goal.goal_organizationId_organization_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|tbl|public.organization",
+        "n|sch|public",
+        "n|col|public.goal.organizationId",
+        "n|col|public.organization.id",
+        "e|uniqueness|public.organization.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "goal"
+      ],
+      "writes": [
+        "s|fk|public.goal.goal_ownerUserId_user_id_fkey",
+        "n|fk|public.goal.goal_ownerUserId_user_id_fkey",
+        "e|fk|public.goal.goal_ownerUserId_user_id_fkey",
+        "n|con|public.goal.goal_ownerUserId_user_id_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|tbl|public.user",
+        "n|sch|public",
+        "n|col|public.goal.ownerUserId",
+        "n|col|public.user.id",
+        "e|uniqueness|public.user.id"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "goal"
+      ],
+      "writes": [
+        "s|fk|public.goal.goal_chat_fkey",
+        "n|fk|public.goal.goal_chat_fkey",
+        "e|fk|public.goal.goal_chat_fkey",
+        "n|con|public.goal.goal_chat_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|tbl|public.chat",
+        "n|sch|public",
+        "n|col|public.goal.chatId",
+        "n|col|public.goal.organizationId",
+        "n|col|public.chat.id",
+        "n|col|public.chat.organizationId",
+        "e|uniqueness|public.chat.id.organizationId"
+      ]
+    },
+    {
+      "statementType": "create_fk",
+      "statementTarget": [
+        "table",
+        "public",
+        "reminder"
+      ],
+      "writes": [
+        "s|fk|public.reminder.reminder_goal_fkey",
+        "n|fk|public.reminder.reminder_goal_fkey",
+        "e|fk|public.reminder.reminder_goal_fkey",
+        "n|con|public.reminder.reminder_goal_fkey"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public",
+        "n|tbl|public.goal",
+        "n|sch|public",
+        "n|col|public.reminder.organizationId",
+        "n|col|public.reminder.goalId",
+        "n|col|public.goal.organizationId",
+        "n|col|public.goal.id",
+        "e|uniqueness|public.goal.id.organizationId"
+      ]
+    },
+    {
+      "statementType": "add_check",
+      "statementTarget": [
+        "table",
+        "public",
+        "reminder"
+      ],
+      "writes": [
+        "s|ck|public.reminder.reminder_goal_task_check",
+        "n|ck|public.reminder.reminder_goal_task_check",
+        "e|ck|public.reminder.reminder_goal_task_check",
+        "n|con|public.reminder.reminder_goal_task_check"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public",
+        "n|col|public.reminder.executionMode",
+        "n|col|public.reminder.goalId",
+        "n|col|public.reminder.kind",
+        "n|col|public.reminder.visibility",
+        "n|col|public.reminder.chatId",
+        "n|col|public.reminder.createdByUserId",
+        "n|col|public.reminder.capMicros",
+        "n|col|public.reminder.board",
+        "n|col|public.reminder.contextMode",
+        "n|col|public.reminder.aisaBudgetMicros"
+      ]
+    },
+    {
+      "statementType": "alter_check",
+      "statementTarget": [
+        "table",
+        "public",
+        "reminder"
+      ],
+      "writes": [
+        "s|ck|public.reminder.reminder_execution_mode_check"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public",
+        "n|col|public.reminder.executionMode",
+        "n|col|public.reminder.chatId",
+        "n|col|public.reminder.visibility",
+        "n|col|public.reminder.createdByUserId",
+        "e|col|public.reminder.executionMode",
+        "e|col|public.reminder.chatId",
+        "e|col|public.reminder.visibility",
+        "e|col|public.reminder.createdByUserId"
+      ],
+      "sqlHash": "2bae56d6bcd82740"
+    },
+    {
+      "statementType": "alter_check",
+      "statementTarget": [
+        "table",
+        "public",
+        "reminder"
+      ],
+      "writes": [
+        "s|ck|public.reminder.reminder_schedule_check"
+      ],
+      "reads": [
+        "n|tbl|public.reminder",
+        "n|sch|public",
+        "n|col|public.reminder.weekdays",
+        "n|col|public.reminder.kind",
+        "n|col|public.reminder.localStart",
+        "n|col|public.reminder.minuteOfDay",
+        "n|col|public.reminder.dayOfMonth",
+        "n|col|public.reminder.everyMinutes",
+        "e|col|public.reminder.weekdays",
+        "e|col|public.reminder.kind",
+        "e|col|public.reminder.localStart",
+        "e|col|public.reminder.minuteOfDay",
+        "e|col|public.reminder.dayOfMonth",
+        "e|col|public.reminder.everyMinutes"
+      ],
+      "sqlHash": "0ea54044e2effc52"
+    },
+    {
+      "statementType": "alter_check",
+      "statementTarget": [
+        "table",
+        "public",
+        "activity_item"
+      ],
+      "writes": [
+        "s|ck|public.activity_item.activity_item_kind_check"
+      ],
+      "reads": [
+        "n|tbl|public.activity_item",
+        "n|sch|public",
+        "n|col|public.activity_item.kind",
+        "n|col|public.activity_item.title",
+        "n|col|public.activity_item.channel",
+        "n|col|public.activity_item.goalId",
+        "n|col|public.activity_item.reminderId",
+        "n|col|public.activity_item.occurrenceId",
+        "n|col|public.activity_item.room",
+        "n|col|public.activity_item.url",
+        "e|col|public.activity_item.kind",
+        "e|col|public.activity_item.title",
+        "e|col|public.activity_item.channel",
+        "e|col|public.activity_item.reminderId",
+        "e|col|public.activity_item.occurrenceId",
+        "e|col|public.activity_item.room",
+        "e|col|public.activity_item.url"
+      ],
+      "sqlHash": "e43febea29bbfd8e"
+    }
+  ],
+  "deltas": [
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "name": "goal",
+        "isRlsEnabled": false,
+        "entityType": "tables"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "activity_item",
+        "name": "goalId",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "id",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "organizationId",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "chatId",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "ownerUserId",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "title",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "instruction",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "visibility",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "capMicros",
+        "type": "bigint",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "status",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "'active'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "pausedFor",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "approvedSteps",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 1,
+        "default": "'{}'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "startTurns",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 1,
+        "default": "'{}'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "startEarlier",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 1,
+        "default": "'{}'",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "postTo",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "board",
+        "type": "jsonb",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "createdAt",
+        "type": "timestamp(3)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": "CURRENT_TIMESTAMP",
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "updatedAt",
+        "type": "timestamp(3)",
+        "typeSchema": null,
+        "notNull": true,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "reminder",
+        "name": "goalId",
+        "type": "text",
+        "typeSchema": null,
+        "notNull": false,
+        "dimensions": 0,
+        "default": null,
+        "generated": null,
+        "identity": null,
+        "entityType": "columns"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_org_id_key",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "organizationId",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          },
+          {
+            "value": "id",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_unfinished_key",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "chatId",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": true,
+        "where": "\"status\" IN ('active', 'paused')",
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_chatId_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "chatId",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "reminder",
+        "name": "reminder_goalId_idx",
+        "nameExplicit": true,
+        "columns": [
+          {
+            "value": "goalId",
+            "isExpression": false,
+            "asc": true,
+            "nullsFirst": false,
+            "opclass": null
+          }
+        ],
+        "isUnique": false,
+        "where": null,
+        "with": "",
+        "method": "btree",
+        "entityType": "indexes"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "activity_item",
+        "name": "activity_item_goal_fkey",
+        "nameExplicit": true,
+        "columns": [
+          "organizationId",
+          "goalId"
+        ],
+        "schemaTo": "public",
+        "tableTo": "goal",
+        "columnsTo": [
+          "organizationId",
+          "id"
+        ],
+        "onUpdate": "NO ACTION",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_organizationId_organization_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "organizationId"
+        ],
+        "schemaTo": "public",
+        "tableTo": "organization",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "CASCADE",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_ownerUserId_user_id_fkey",
+        "nameExplicit": false,
+        "columns": [
+          "ownerUserId"
+        ],
+        "schemaTo": "public",
+        "tableTo": "user",
+        "columnsTo": [
+          "id"
+        ],
+        "onUpdate": "CASCADE",
+        "onDelete": "SET NULL",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_chat_fkey",
+        "nameExplicit": true,
+        "columns": [
+          "chatId",
+          "organizationId"
+        ],
+        "schemaTo": "public",
+        "tableTo": "chat",
+        "columnsTo": [
+          "id",
+          "organizationId"
+        ],
+        "onUpdate": "CASCADE",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "reminder",
+        "name": "reminder_goal_fkey",
+        "nameExplicit": true,
+        "columns": [
+          "organizationId",
+          "goalId"
+        ],
+        "schemaTo": "public",
+        "tableTo": "goal",
+        "columnsTo": [
+          "organizationId",
+          "id"
+        ],
+        "onUpdate": "CASCADE",
+        "onDelete": "CASCADE",
+        "entityType": "fks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_pkey",
+        "columns": [
+          "id"
+        ],
+        "nameExplicit": false,
+        "entityType": "pks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_cap_check",
+        "value": "\"capMicros\" > 0",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_visibility_check",
+        "value": "\"visibility\" IN ('personal', 'org')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_status_check",
+        "value": "\"status\" IN ('active', 'paused', 'completed', 'stopped')",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "goal",
+        "name": "goal_paused_check",
+        "value": "(\"status\" = 'paused') = (\"pausedFor\" IS NOT NULL) AND\n    (\"pausedFor\" IS NULL OR \"pausedFor\" IN ('owner', 'credits', 'access'))",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "create",
+      "row": {
+        "schema": "public",
+        "table": "reminder",
+        "name": "reminder_goal_task_check",
+        "value": "(\"executionMode\" = 'goal') = (\"goalId\" IS NOT NULL) AND\n    (\"kind\" <> 'event' OR \"goalId\" IS NOT NULL) AND\n    (\"goalId\" IS NULL OR \"visibility\" = 'personal' AND num_nonnulls(\"chatId\", \"createdByUserId\",\n      \"capMicros\", \"board\", \"contextMode\", \"aisaBudgetMicros\") = 0)",
+        "entityType": "checks"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "checks\u0000[\"public\",\"reminder\",\"reminder_execution_mode_check\"]",
+      "set": {
+        "value": "((\"executionMode\" = ANY (ARRAY['turn'::text, 'memory'::text, 'goal'::text])) AND ((\"executionMode\" <> 'memory'::text) OR ((\"chatId\" IS NOT NULL) AND (visibility = 'org'::text) AND (\"createdByUserId\" IS NULL))))"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "checks\u0000[\"public\",\"reminder\",\"reminder_schedule_check\"]",
+      "set": {
+        "value": "((weekdays IS NOT NULL) AND (((kind = 'once'::text) AND (\"localStart\" IS NOT NULL) AND (\"minuteOfDay\" IS NULL) AND (cardinality(weekdays) = 0) AND (\"dayOfMonth\" IS NULL) AND (\"everyMinutes\" IS NULL)) OR ((kind = 'weekly'::text) AND (\"localStart\" IS NULL) AND ((\"minuteOfDay\" >= 0) AND (\"minuteOfDay\" <= 1439)) AND ((cardinality(weekdays) >= 1) AND (cardinality(weekdays) <= 7)) AND (weekdays <@ ARRAY[1, 2, 3, 4, 5, 6, 7]) AND (\"dayOfMonth\" IS NULL) AND (\"everyMinutes\" IS NULL)) OR ((kind = 'monthly'::text) AND (\"localStart\" IS NULL) AND ((\"minuteOfDay\" >= 0) AND (\"minuteOfDay\" <= 1439)) AND (cardinality(weekdays) = 0) AND ((\"dayOfMonth\" >= 1) AND (\"dayOfMonth\" <= 31)) AND (\"everyMinutes\" IS NULL)) OR ((kind = 'interval'::text) AND (\"localStart\" IS NOT NULL) AND (\"minuteOfDay\" IS NULL) AND (cardinality(weekdays) = 0) AND (\"dayOfMonth\" IS NULL) AND (\"everyMinutes\" >= 10)) OR ((kind = 'event'::text) AND (\"localStart\" IS NULL) AND (\"minuteOfDay\" IS NULL) AND (cardinality(weekdays) = 0) AND (\"dayOfMonth\" IS NULL) AND (\"everyMinutes\" IS NULL))))"
+      }
+    },
+    {
+      "op": "alter",
+      "key": "checks\u0000[\"public\",\"activity_item\",\"activity_item_kind_check\"]",
+      "set": {
+        "value": "CASE \"kind\"\n    WHEN 'approval' THEN \"title\" IS NOT NULL AND \"channel\" IS NOT NULL AND num_nonnulls(\"goalId\", \"reminderId\", \"occurrenceId\") = 0\n    WHEN 'question' THEN \"title\" IS NOT NULL AND num_nonnulls(\"goalId\", \"reminderId\") = 1 AND num_nonnulls(\"channel\", \"room\", \"url\", \"occurrenceId\") = 0\n    WHEN 'run' THEN \"occurrenceId\" IS NOT NULL AND num_nonnulls(\"title\", \"channel\", \"room\", \"url\", \"goalId\", \"reminderId\") = 0\n    ELSE false END"
+      }
+    }
+  ]
+}

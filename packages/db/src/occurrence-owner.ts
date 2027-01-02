@@ -10,9 +10,12 @@ import { sql } from "drizzle-orm";
 export async function withPendingOccurrence<T>(
   occurrenceId: string,
   write: (tx: Database) => Promise<T>,
+  /** For a goal's task: every change to a goal locks the goal before the runs of its tasks. */
+  goalId?: string,
 ): Promise<{ owned: true; value: T } | { owned: false }> {
   return transaction(
     async (tx) => {
+      if (goalId) await tx.execute(sql`SELECT id FROM goal WHERE id = ${goalId} FOR UPDATE`);
       const rows = await tx.execute<{ status: string }>(sql`
         SELECT status FROM reminder_occurrence WHERE id = ${occurrenceId} FOR UPDATE
       `, "objects");

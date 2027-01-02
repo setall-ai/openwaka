@@ -1,4 +1,4 @@
-import { db, LocalDirBlobStore, requireRow, tables } from "@waka/db";
+import { db, LocalDirBlobStore, requireRow, startGoal, tables } from "@waka/db";
 import { eq, inArray, sql } from "drizzle-orm";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
@@ -181,12 +181,10 @@ it("previews only installed connections and explicit references in readable unfi
     { ...base, title: "Finished", status: "completed" },
     { ...base, title: "Plan", instruction: "Explain planning with /else--plan and plan-more." },
   ]).returning();
-  for (const creator of [admin, member]) {
+  for (const [creator, title, instruction, task] of [[admin, "My goal", base.instruction, "Ask"], [member, "Hidden goal", base.instruction, "Ask"], [admin, "My goal's task", "Ask", base.instruction]] as const) {
     const account = requireRow(await db.query.member.findFirst({ where: { userId: creator, organizationId: orgId } }));
-    const [chat] = await db.insert(tables.chat).values({ organizationId: orgId, platform: "web", chatType: "p2p",
-      channelId: "web:" + account.id + ":goal-" + randomUUID(), threadRootId: account.id }).returning();
-    await db.insert(tables.reminder).values({ ...base, chatId: chat.id, createdByUserId: creator,
-      contextMode: "conversation", title: creator === admin ? "My goal" : "Hidden goal", capMicros: BigInt(10000) });
+    await startGoal({ app: "web", organizationId: orgId, userId: creator, memberId: account.id, threadId: "web:" + account.id + ":goal-" + randomUUID() },
+      { title, instruction, plan: ["Ask"], capMicros: BigInt(10000), tasks: [{ title, instruction: task, timeZone: "UTC", schedule: { kind: "weekly", weekdays: [1], minuteOfDay: 540 } }] });
   }
   const response = await removal();
   assert.match(response.headers.get("cache-control")!, /no-store/);
@@ -194,7 +192,7 @@ it("previews only installed connections and explicit references in readable unfi
   assert.deepEqual(result.services, [{ name: "Reports 2", domain: "report.example.org" }]);
   assert.deepEqual(result.skills, ["plan"]);
   assert.equal(result.incomplete, false);
-  assert.deepEqual(result.tasks.map((task: { title: string }) => task.title).sort(), ["My goal", "My report", "Weekly run"]);
+  assert.deepEqual(result.tasks.map((task: { title: string }) => task.title).sort(), ["My goal", "My goal's task", "My report", "Weekly run"]);
   assert.doesNotMatch(JSON.stringify(result), /private draft|Hidden|Other team|\/tools/);
   const remove = (revision: string) => removeRoute(new Request("http://localhost/api", { method: "DELETE",
     body: JSON.stringify({ id: plugin.id, revision }) }), ctx());

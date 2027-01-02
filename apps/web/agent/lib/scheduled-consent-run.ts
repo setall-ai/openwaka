@@ -12,7 +12,7 @@ export async function consentingTask(auth: MemberAuth) {
   const attrs = auth.current?.attributes;
   if (!attrs?.scheduledOccurrenceId || attrs.goalId || attrs.eventRunId) return null;
   const task = await liveScheduledTask(auth);
-  if (!task || task.capMicros !== null) return null;
+  if (!task) return null;
   return task.status === "active" || (task.status === "completed" && task.kind === "once") ? task : null;
 }
 

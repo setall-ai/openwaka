@@ -12,7 +12,7 @@ export type QuestionOutcome = "answered" | "withdrawn";
 // Opaque, and the same before and after the request is handled. What it stands for is checked again wherever it is used.
 const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 export const approvalItemId = (sessionId: string, interactionId: string) => hash("approval", sessionId, interactionId);
-export const questionItemId = ({ id, board }: Pick<GoalRow, "id" | "board">) => hash("question", id, board?.waitingSince ?? "", board?.waitingFor ?? "");
+export const questionItemId = ({ id, board }: Pick<GoalRow, "id" | "board">) => hash("question", id, board.waitingSince ?? "", board.waitingFor ?? "");
 
 /** What the member already did with the item stays. Only a real outcome replaces "dismissed", and nothing replaces a real one. */
 async function keepOutcome(tx: Database, item: NewItem) {
@@ -54,10 +54,10 @@ export async function settleWaitingApproval(sessionId: string, interactionId: st
  * transaction that takes the question off.
  */
 export async function settleGoalQuestion(tx: Database, goal: GoalRow, outcome: QuestionOutcome | null) {
-  if (!goal.board?.waitingFor || !goal.createdByUserId) return;
+  if (!goal.board.waitingFor || !goal.ownerUserId) return;
   if (!outcome) return void await dropOpened(tx, questionItemId(goal));
-  await keepOutcome(tx, { id: questionItemId(goal), organizationId: goal.organizationId, userId: goal.createdByUserId, kind: "question",
-    title: goal.board.waitingFor, reminderId: goal.id, outcome, at: new Date() });
+  await keepOutcome(tx, { id: questionItemId(goal), organizationId: goal.organizationId, userId: goal.ownerUserId, kind: "question",
+    title: goal.board.waitingFor, goalId: goal.id, outcome, at: new Date() });
 }
 
 /** The page looks back 12 months. */

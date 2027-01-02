@@ -1,9 +1,7 @@
 "use client";
 
 import * as React from "react";
-import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { History, Play, X } from "lucide-react";
+import { Play, X } from "lucide-react";
 import { toast } from "sonner";
 import type { UIMessage } from "ai";
 
@@ -151,7 +149,6 @@ export function useGoalChange(
   reload: () => Promise<unknown>,
   onChanged?: () => Promise<unknown>,
 ) {
-  const router = useRouter();
   const { reload: reloadList } = useGoals();
   const [busy, setBusy] = React.useState(false);
   const change = React.useCallback(
@@ -160,11 +157,7 @@ export function useGoalChange(
       let refused: string | null = null;
       for (const input of inputs) {
         const { status, body } = await changeOrgGoal(orgId, goalId!, input);
-        if (status === 200) {
-          // Whoever takes a goal over goes on in the new one.
-          if (typeof body.goalId === "string") router.push(`/goals/${body.goalId}`);
-          continue;
-        }
+        if (status === 200) continue;
         refused = typeof body.error === "string" ? body.error : `HTTP ${status}`;
         break;
       }
@@ -175,7 +168,7 @@ export function useGoalChange(
       setBusy(false);
       return refused;
     },
-    [goalId, onChanged, orgId, reload, reloadList, router],
+    [goalId, onChanged, orgId, reload, reloadList],
   );
   return { busy, change };
 }
@@ -366,17 +359,9 @@ export function useGoalConversation({
 
   const lines = between(shown.map(({ at }) => at), written, now, timeZone);
   const above = (index: number) => {
-    const earlier = !index && goal?.earlier;
-    if (!lines[index]!.length && !earlier) return null;
+    if (!lines[index]!.length) return null;
     return (
       <>
-        {earlier ? (
-          <ChatLine icon={History} className="mt-0">
-            <Link href={`/goals/${earlier}`} className="underline underline-offset-4 hover:text-foreground">
-              {t("goalsEarlier")}
-            </Link>
-          </ChatLine>
-        ) : null}
         {lines[index]!.map(({ at, line }, position) => {
           if (!line) {
             return (
@@ -389,7 +374,7 @@ export function useGoalConversation({
             <ChatLine
               key={`${position}-${at}`}
               icon={line.end && goal!.state === "stopped" ? X : undefined}
-              className={!index && !position && !earlier ? "mt-0" : undefined}
+              className={!index && !position ? "mt-0" : undefined}
             >
               {line.end ? line.text : <Markdown source={line.text} className="leading-5 text-inherit [&_p]:my-0" />}
             </ChatLine>

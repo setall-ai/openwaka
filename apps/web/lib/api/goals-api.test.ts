@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, test, type TestContext } from "node:test";
-import { CHARGE_ROW_ID_PREFIX, createReminder, approvedGoal, changeGoal, db, pauseGoal, goalLogGiven, sealChannelSecret, setGoalApproval, setGoalPeople, startGoal, tables, parseWebThreadId, webConversationThreadId, webThreadId, type GoalActor } from "@waka/db";
-import { dropTestOrgs, dropTestUsers, makeTestMember, makeTestOrg, makeTestUser } from "@waka/db/testing";
+import { CHARGE_ROW_ID_PREFIX, addGoalTask, createReminder, approvedGoal, changeGoal, db, eventTask, listGoalTasks, pauseGoal, sealChannelSecret, setGoalTask, transaction, setGoalApproval, setGoalPeople, startGoal, tables, parseWebThreadId, webConversationThreadId, webThreadId, type GoalActor } from "@waka/db";
+import { dropTestOrgs, dropTestUsers, makeTestMember, makeTestOrg, makeTestUser, moveGoalCheck, storedGoal } from "@waka/db/testing";
 import { and, eq } from "drizzle-orm";
 
 import { GET as list } from "../../app/api/orgs/[orgId]/goals/route";
@@ -88,13 +88,14 @@ async function workspace(t: TestContext, { billing = true, slackFails = false } 
       { ...base, id: charge, turnId: CHARGE_ROW_ID_PREFIX + turn, role: "assistant", status: "done", costMicrosUsd: credits * credit },
     ]);
     // Two checks can be made within a millisecond, and a goal has only one at any time.
-    await db.insert(tables.reminderOccurrence).values({ reminderId: row.id, scheduledAt: new Date(Date.now() + ++checks), messageId: turn });
+    const task = (await db.query.reminder.findFirst({ where: { goalId: row.id }, columns: { id: true } }))!;
+    await db.insert(tables.reminderOccurrence).values({ reminderId: task.id, scheduledAt: new Date(Date.now() + ++checks), messageId: turn });
   }
   /** The goal has waited this many hours for an answer. */
   async function wait({ actor, row }: { actor: GoalActor; row: { id: string } }, hours: number, waitingFor = "Which one?") {
     await changeGoal(actor, row.id, { action: "update", plan: [{ step: "Find people", done: false }], progress: "Found 40", waitingFor });
-    const { board } = (await db.query.reminder.findFirst({ where: { id: row.id }, columns: { board: true } }))!;
-    await db.update(tables.reminder).set({ board: { ...board!, waitingSince: ago(hours) } as typeof board }).where(eq(tables.reminder.id, row.id));
+    const { board } = await storedGoal(row.id);
+    await db.update(tables.goal).set({ board: { ...board, waitingSince: ago(hours) } }).where(eq(tables.goal.id, row.id));
   }
   const request = (body?: unknown) => new Request("http://localhost", body === undefined ? {} : { method: "PATCH", body: JSON.stringify(body) });
   return {
@@ -171,7 +172,7 @@ test("only new console tabs of enabled teams get unified goals", async t => {
   assert.equal(await enabled(), true);
 });
 
-test("lists and detail distinguish owner, access, credit and legacy pauses", async t => {
+test("lists and detail distinguish owner, access and credit pauses", async t => {
   const w = await workspace(t);
   const { row, actor } = await w.goal(w.ada, "Waiting");
   const reason = async (expected: GoalSummary["pausedFor"]) => {
@@ -181,28 +182,26 @@ test("lists and detail distinguish owner, access, credit and legacy pauses", asy
     assert.equal((await w.read(row.id)).goal.pausedFor, expected);
   };
   await reason(null);
-  await pauseGoal(w.orgId, row.id);
+  await pauseGoal(w.orgId, row.id, "access");
   await setGoalApproval(actor, "Send?");
   await reason("access");
   await w.change(row.id, { action: "resume" });
-  assert.equal("pausedFor" in (await db.query.reminder.findFirst({ where: { id: row.id } }))!.board!, false);
-  await w.change(row.id, { action: "pause" });
-  await reason("owner");
-  await db.update(tables.reminder).set({ board: row.board }).where(eq(tables.reminder.id, row.id));
-  await reason("owner");
-  assert.deepEqual(await w.change(row.id, { action: "complete" }), [409, "conflict"]);
+  await reason(null);
   await w.change(row.id, { action: "pause" });
   await w.spend(row, 100);
   await reason("owner"); // A late charge cannot change why the owner paused.
-  assert.deepEqual(await w.change(row.id, { action: "complete" }), [409, "conflict"]);
-  await db.update(tables.reminder).set({ board: row.board }).where(eq(tables.reminder.id, row.id));
+  assert.deepEqual(await w.change(row.id, { action: "resume" }), [400, "goal_cap_too_low"]);
+  await w.change(row.id, { action: "cap", capCredits: 200 });
+  await reason(null); // The page asked for it in order to resume.
+  await w.spend(row, 100);
+  await pauseGoal(w.orgId, row.id, "credits");
   await reason("credits");
   assert.equal((await w.list()).body.goals[0]?.capped, true);
-  assert.deepEqual(await w.change(row.id, { action: "reopen" }), [400, "goal_cap_too_low"]);
-  await w.change(row.id, { action: "cap", capCredits: 200 });
+  assert.deepEqual(await w.change(row.id, { action: "resume" }), [400, "goal_cap_too_low"]);
+  await w.change(row.id, { action: "cap", capCredits: 300 });
   await reason(null);
   // Team-level credits pause while under the goal's own cap omits `capped` so the UI distinguishes it from own-cap exhaustion.
-  await pauseGoal(w.orgId, row.id, { reason: "credits" });
+  await pauseGoal(w.orgId, row.id, "credits");
   await reason("credits");
   assert.equal((await w.list()).body.goals[0]?.capped, undefined);
   await w.change(row.id, { action: "resume" });
@@ -212,19 +211,18 @@ test("lists and detail distinguish owner, access, credit and legacy pauses", asy
   assert.deepEqual(await w.change(row.id, { action: "reopen" }), [400, "goal_cap_too_low"]);
 });
 
-for (const reason of ["credits", "access", "legacy"] as const) test(`a goal paused for ${reason} can be marked complete without starting work`, async t => {
+for (const reason of ["credits", "access"] as const) test(`a goal paused for ${reason} can be marked complete without starting work`, async t => {
   const w = await workspace(t);
   const { row } = await w.goal(w.ada, "Waiting");
-  if (reason !== "access") await w.spend(row, 100);
-  if (reason === "legacy") await db.update(tables.reminder).set({ status: "paused", nextRunAt: null }).where(eq(tables.reminder.id, row.id));
-  else await pauseGoal(w.orgId, row.id, { reason });
-  assert.equal((await w.read(row.id)).goal.pausedFor, reason === "access" ? "access" : "credits");
+  if (reason === "credits") await w.spend(row, 100);
+  await pauseGoal(w.orgId, row.id, reason);
+  assert.equal((await w.read(row.id)).goal.pausedFor, reason);
   assert.deepEqual(await w.change(row.id, { action: "complete" }), [200, undefined]);
   const [item] = (await w.list()).body.goals;
   const { goal } = await w.read(row.id);
-  for (const summary of [item, goal]) assert.deepEqual([summary.state, summary.pausedFor, summary.nextCheckAt], ["paused", "owner", null]);
+  for (const summary of [item, goal]) assert.deepEqual([summary.state, summary.pausedFor, summary.nextCheckAt], ["done", null, null]);
   assert.deepEqual(await w.change(row.id, { action: "complete" }), [409, "conflict"]);
-  if (reason !== "access") assert.deepEqual(await w.change(row.id, { action: "reopen" }), [400, "goal_cap_too_low"]);
+  if (reason === "credits") assert.deepEqual(await w.change(row.id, { action: "reopen" }), [400, "goal_cap_too_low"]);
 });
 
 test("a new goal in the Slack thread prevents reopening the old one", async t => {
@@ -338,12 +336,21 @@ test("the creator pauses, resumes, stops and changes the cap", async (t) => {
 
   // At its cap the goal is paused and cannot go on until the cap is raised, which also resumes it.
   await w.spend(row, 1);
-  await w.change(row.id, { action: "pause" });
-  await changed("pause");
+  await pauseGoal(w.orgId, row.id, "credits");
   assert.deepEqual(await w.change(row.id, { action: "resume" }), [400, "goal_cap_too_low"]);
   assert.deepEqual(await w.change(row.id, { action: "cap", capCredits: 60 }), [200, undefined]);
   await changed("cap");
   assert.equal(await state(), "active");
+
+  // After the owner paused it, a new cap leaves it paused, unless a late charge used the old one up and resuming asked for more.
+  assert.deepEqual(await w.change(row.id, { action: "pause" }), [200, undefined]);
+  await changed("pause");
+  for (const [capCredits, spent, after] of [[61, 20, "paused"], [80, 0, "active"]] as const) {
+    assert.deepEqual(await w.change(row.id, { action: "cap", capCredits }), [200, undefined]);
+    await changed("cap");
+    assert.equal(await state(), after);
+    if (spent) await w.spend(row, spent);
+  }
 
   assert.deepEqual(await w.change(row.id, { action: "stop" }), [200, undefined]);
   await changed("stop");
@@ -370,8 +377,10 @@ test("what wakes a goal is listed without provider IDs, and goals show while Sla
     { organizationId: w.orgId, kind: "webhook", name: "Orders", webhookAuthMode: "hmac_sha256", webhookSecretSealed: "sealed" },
     { organizationId: w.orgId, kind: "webhook", name: "Paused", status: "paused", webhookAuthMode: "hmac_sha256", webhookSecretSealed: "sealed" },
   ]).returning();
+  const tasks = await db.insert(tables.reminder).values(sources.map(source => ({ organizationId: w.orgId, goalId: row.id, executionMode: "goal" as const, visibility: "personal" as const,
+    title: source.name, instruction: "Continue the goal.", kind: "event" as const, timeZone: "UTC" }))).returning();
   await db.insert(tables.eventHandler).values(sources.map((source, i) => ({
-    organizationId: w.orgId, sourceId: source.id, reminderId: row.id, title: "Watching", instruction: "Continue the goal.", createdAt: new Date(i),
+    organizationId: w.orgId, sourceId: source.id, reminderId: tasks[i].id, title: "Watching", instruction: "Continue the goal.", createdAt: new Date(i),
     match: ([{ threadId: ["secret-thread"] }, { channel: ["CDEALS"] }, { order: ["secret-order"] }, { order: ["x"] }] as Record<string, string[]>[])[i],
   })));
   const { goal } = await w.read(row.id);
@@ -410,9 +419,9 @@ test("the menu shows Goals unless the team turned them off and has none, and onl
 test("the list keeps all unfinished goals and the 100 most recently closed goals", async t => {
   const w = await workspace(t);
   const { row } = await w.goal(w.ada, "Still active");
-  await db.insert(tables.reminder).values(Array.from({ length: 101 }, (_, i) => ({
-    ...row, id: randomUUID(), title: "Closed " + i, nextRunAt: null, updatedAt: new Date(Date.now() - i * 1000),
-    status: i % 2 ? "completed" as const : "cancelled" as const,
+  await db.insert(tables.goal).values(Array.from({ length: 101 }, (_, i) => ({
+    ...row, id: randomUUID(), title: "Closed " + i, updatedAt: new Date(Date.now() - i * 1000),
+    status: i % 2 ? "completed" as const : "stopped" as const,
   })));
   const { goals } = (await w.list()).body;
   assert.equal(goals.length, 101);
@@ -585,13 +594,13 @@ async function shared(t: TestContext) {
     mails.push(JSON.parse(String(init.body)));
     return Response.json({ id: randomUUID() });
   });
-  const stored = (id: string) => db.query.reminder.findFirst({ where: { id } }).then(row => row!);
+  const stored = storedGoal;
   const by = async (user: string, id: string, body: unknown) => { w.as(user); return w.change(id, body); };
   const seen = async (user: string, id: string) => { w.as(user); return (await w.read(id)).goal; };
   return { ...w, cleo, ids: { ada, bob, cleo: third }, begin, mails, stored, by, seen };
 }
 
-test("only the owner can mark an active goal complete and it reads as an owner pause", async t => {
+test("only the owner can mark an active goal complete, and can reopen it", async t => {
   const w = await shared(t);
   const { row: { id } } = await w.begin("Book calls", "personal", [w.ids.bob]);
   const events = captureProductEvents(t);
@@ -600,7 +609,7 @@ test("only the owner can mark an active goal complete and it reads as an owner p
   w.as(w.ada);
   assert.deepEqual(await w.change(id, complete), [200, undefined]);
   const { goal } = await w.read(id);
-  assert.deepEqual([goal.state, goal.pausedFor, goal.nextCheckAt], ["paused", "owner", null]);
+  assert.deepEqual([goal.state, goal.pausedFor, goal.nextCheckAt], ["done", null, null]);
   assert.deepEqual(await w.change(id, complete), [409, "conflict"]);
   const event = await events.next();
   assert.deepEqual([event.event, event.properties.action], ["waka_goal_changed", "complete"]);
@@ -608,7 +617,7 @@ test("only the owner can mark an active goal complete and it reads as an owner p
   assert.deepEqual(await w.change(id, { action: "reopen" }), [200, undefined]);
   assert.equal((await w.read(id)).goal.pausedFor, null);
   await w.change(id, { action: "pause" });
-  assert.deepEqual(await w.change(id, complete), [409, "conflict"], "cannot relax a pause");
+  assert.deepEqual(await w.change(id, complete), [200, undefined], "also while it is paused");
 });
 
 test("only the owner can reopen a completed goal over its cap with a new limit above spending", async t => {
@@ -642,7 +651,7 @@ test("only the owner can reopen, with the original approval, spend and next chec
   for (const other of [w.bob, w.cleo]) assert.deepEqual(await w.by(other, id, reopen), [404, "not_found"]);
   w.as(w.ada);
   const results = await Promise.all([w.change(id, reopen), w.change(id, reopen)]);
-  assert.deepEqual(results.sort(), [[200, undefined], [409, "conflict"]]);
+  assert.deepEqual(results, [[200, undefined], [200, undefined]], "the second one changes nothing");
   const after = (await w.read(id)).goal;
   assert.deepEqual([after.state, after.credits?.used, after.nextCheckAt, after.result, after.log?.[0].text],
     ["active", 30, at.toISOString(), null, "All booked"]);
@@ -650,6 +659,7 @@ test("only the owner can reopen, with the original approval, spend and next chec
   const event = await events.next();
   assert.deepEqual([event.event, event.distinct_id, event.properties.org_id, event.properties.action], ["waka_goal_changed", w.ada, w.orgId, "reopen"]);
   assert.doesNotMatch(JSON.stringify(event), new RegExp(id + "|Book calls"));
+  await events.next();
   await events.none();
 });
 
@@ -741,94 +751,57 @@ test("an offer changes nothing about the goal, and ends with a decline, a take-b
   assert.deepEqual(await w.change((await w.goal(w.ada, "Slack", "CSALES")).row.id, offer(ids.bob)), [409, "conflict"], "a Slack goal");
 });
 
-test("accepting ends the old goal and starts one goal of the new owner, with the credits that are left", async t => {
+test("accepting keeps the goal with its tasks, runs and spend, and leaves behind what the old owner allowed for themselves", async t => {
   const w = await shared(t), { ids } = w, { row, actor } = await w.begin(), { id } = row;
   const plan = [{ step: "Find people", done: true }, { step: "Book calls", done: false }];
   await changeGoal(actor, id, { action: "update", plan, progress: "Found 40" });
   await changeGoal(actor, id, { action: "update", plan, progress: "Booked 2", waitingFor: "Which day?" });
   await setGoalApproval(actor, "Send the email?");
   await w.spend(row, 60);
-  const [source] = await db.insert(tables.eventSource).values({ organizationId: w.orgId, kind: "webhook", name: "Orders", webhookAuthMode: "hmac_sha256", webhookSecretSealed: "sealed" }).returning();
-  await db.insert(tables.eventHandler).values({ organizationId: w.orgId, sourceId: source.id, reminderId: id, title: "Orders", instruction: "", createdByUserId: w.ada, match: { status: ["open"] } });
+  const weekly = { kind: "weekly" as const, weekdays: [1], minuteOfDay: 600 };
+  const [on, off] = [await addGoalTask(actor, id, { title: "Report", instruction: "Write it", timeZone: "UTC", schedule: weekly }),
+    await addGoalTask(actor, id, { title: "Tidy", instruction: "Sort it", timeZone: "UTC", schedule: weekly })];
+  await setGoalTask(actor, id, off.id, "off");
+  const source = (ownerMemberId?: string) => ({ organizationId: w.orgId, kind: "webhook" as const, name: ownerMemberId ? "Mine" : "Orders", ownerMemberId, webhookAuthMode: "hmac_sha256" as const, webhookSecretSealed: "sealed" });
+  const sources = await db.insert(tables.eventSource).values([source(), source(ids.ada)]).returning();
+  const watches = await transaction(tx => Promise.all(sources.map(({ id: sourceId, name }) => eventTask(tx, row, sourceId, { title: name, instruction: "Look" }))));
+  await db.insert(tables.eventHandler).values(sources.map((each, i) => ({ organizationId: w.orgId, sourceId: each.id, reminderId: watches[i], title: each.name, instruction: "", createdByUserId: w.ada, match: { status: ["open"] } })));
   await db.insert(tables.chatStateCache).values({ keyPrefix: "web", cacheKey: `goal-grants:${id}:${w.ada}:${actor.threadId}`, value: '["account"]', expiresAt: new Date(Date.now() + 60_000) });
   await w.by(w.ada, id, { action: "offer", memberId: ids.bob });
-  const old = await w.stored(id);
+  const old = await w.stored(id), tasksOf = async () => (await listGoalTasks(actor, id)).tasks;
+  const before = await tasksOf();
 
   w.as(w.bob);
-  // More credits than are left are not B's to take with the goal.
-  const both = await Promise.all([1, 2].map(() => w.change(id, { action: "accept", capCredits: 500 })));
+  const both = await Promise.all([1, 2].map(() => w.change(id, { action: "accept" })));
   assert.deepEqual(both.map(([status]) => status).sort(), [200, 409], "two accepts at the same moment");
-  const mine = await db.query.reminder.findMany({ where: { organizationId: w.orgId, createdByUserId: w.bob }, with: { chat: true } });
-  assert.equal(mine.length, 1);
-  const [next] = mine, { chat } = next;
-  const [entry] = next.board!.log.slice(-1);
+  const next = await w.stored(id), entry = next.board.log.at(-1)!;
   assert.equal(entry.text, "Ada handed this goal over to Bob.");
-  assert.partialDeepStrictEqual(next, { title: row.title, instruction: row.instruction, status: "active", visibility: "personal", capMicros: BigInt(40 * credit),
-    board: { plan, progress: "Booked 2", log: [...old.board!.log, entry] } });
-  assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(next.board))).sort(), ["log", "plan", "progress", "takenFrom", "takenOver"], "nothing that waited for Ada comes along");
-  const wait = next.nextRunAt!.getTime() - Date.now();
-  assert.ok(wait > 0 && wait <= 120_000);
-  assert.equal(chat!.threadRootId, ids.bob);
-  assert.equal(parseWebThreadId(chat!.channelId)?.memberId, ids.bob);
-  assert.match(parseWebThreadId(chat!.channelId)?.conversation ?? "", /^goal-/);
-  assert.deepEqual(await db.query.eventHandler.findMany({ where: { organizationId: w.orgId } }), []);
-  assert.deepEqual(await db.query.chatStateCache.findMany({ where: { keyPrefix: "web", cacheKey: { like: `goal-%:${next.id}%` } } }), [], "no account is approved");
+  assert.partialDeepStrictEqual(next, { title: row.title, instruction: row.instruction, chatId: row.chatId, ownerUserId: w.bob, status: "active", visibility: "org", capMicros: BigInt(100 * credit),
+    board: { plan, progress: "Booked 2", waitingFor: "Which day?", log: [...old.board.log, entry] } });
+  assert.equal(next.board.approval, undefined, "the card was Ada's to answer");
+  assert.equal(next.chat.threadRootId, ids.bob);
+  assert.equal(next.chat.channelId, webConversationThreadId(ids.bob, parseWebThreadId(actor.threadId)!.conversation!));
+  assert.deepEqual(await db.query.chatStateCache.findMany({ where: { keyPrefix: "web", cacheKey: { like: `goal-%:${id}%` } } }), [], "no account is approved");
 
-  const ended = await w.stored(id);
-  assert.deepEqual({ ...ended, updatedAt: null }, { ...old, updatedAt: null, status: "cancelled", nextRunAt: null, scheduleVersion: old.scheduleVersion + 1,
-    board: { ...old.board, log: [...old.board!.log, entry] } }, "as Stop does, with one more line in the log");
-  for (const user of [w.ada, w.bob, w.cleo]) {
-    const goal = await w.seen(user, id);
-    assert.deepEqual([goal.state, goal.conversation, goal.log![0], goal.offer], ["stopped", user === w.ada ? parseWebThreadId(actor.threadId)!.conversation : actor.threadId, entry, undefined]);
-    assert.equal(goal.credits!.used + 40, goal.credits!.cap);
-    const summary = (await w.list()).body.goals.find(goal => goal.id === id)!;
-    for (const item of [goal, summary]) {
-      if (user === w.bob) assert.equal(item.replacedBy, next.id);
-      else assert.equal("replacedBy" in item, false);
-    }
-  }
-  assert.deepEqual(await w.by(w.ada, id, { action: "reopen" }), [409, "conflict"]);
-  const taken = await w.seen(w.bob, next.id);
-  assert.deepEqual([taken.access, taken.people, taken.log![0], taken.credits], ["owner", [], entry, { used: 0, cap: 40, checksLeft: 0 }]);
-  for (const user of [w.ada, w.cleo]) {
-    w.as(user);
-    assert.equal((await w.read(next.id)).status, 404, "nobody else, until the new owner adds them");
-  }
-});
+  const after = await tasksOf();
+  assert.deepEqual(after.map(task => [task.id, task.title, task.instruction]), before.map(task => [task.id, task.title, task.instruction]));
+  const state = (id: string) => after.find(task => task.id === id)!;
+  assert.deepEqual([state(on.id).state, state(on.id).nextRunAt, state(off.id).state], ["on", on.nextRunAt, "off"]);
+  const errors = watches.map(id => { const { schedule } = state(id); return schedule.kind === "event" && schedule.error; });
+  assert.deepEqual(errors, [null, "reconnect"], "only a watch on an account of Ada's has to be set up again");
+  const handlers = await db.query.eventHandler.findMany({ where: { organizationId: w.orgId }, orderBy: { title: "asc" } });
+  assert.deepEqual(handlers.map(({ title, status, createdByUserId }) => [title, status, createdByUserId]), [["Mine", "paused", w.ada], ["Orders", "active", w.bob]]);
 
-test("a goal that was taken over leads to the one before it, for those who can open that conversation", async t => {
-  const w = await shared(t), { ids } = w;
-  const handOver = async (id: string, from: string, to: string) => {
-    await w.by(from, id, { action: "offer", memberId: `m-${w.orgId}-${to}` });
-    assert.equal((await w.by(to, id, { action: "accept" }))[0], 200);
-    const row = await db.query.reminder.findFirst({ where: { organizationId: w.orgId, createdByUserId: to }, with: { chat: true } });
-    const actor = { app: "web" as const, organizationId: w.orgId, memberId: `m-${w.orgId}-${to}`, userId: to, threadId: row!.chat!.channelId };
-    return { id: row!.id, actor };
-  };
-  const { row: { id: first } } = await w.begin("Book calls", "personal", [ids.bob]);
-  assert.equal((await w.seen(w.bob, first)).earlier, undefined);
-  const { id: second, actor } = await handOver(first, w.ada, w.bob);
-  assert.equal((await w.seen(w.bob, second)).earlier, first);
-  await w.by(w.bob, second, { action: "people", memberIds: [ids.ada, ids.cleo] });
-  assert.equal((await w.seen(w.ada, second)).earlier, first);
-  assert.equal(await w.seen(w.cleo, first), undefined);
-  assert.ok(!("earlier" in await w.seen(w.cleo, second)), "Cleo was not in the first conversation");
+  const taken = await w.seen(w.bob, id);
+  assert.deepEqual(taken.watches!.filter(({ reconnect }) => reconnect).length, 1, "the page names the watch to set up again");
+  assert.deepEqual([taken.access, taken.people?.map(person => person.name).sort(), taken.log![0], taken.credits?.used, taken.credits?.cap], ["owner", ["Ada", "Cleo"], entry, 60, 100]);
+  for (const user of [w.ada, w.cleo]) assert.partialDeepStrictEqual(await w.seen(user, id), { mine: false, state: "waiting", credits: { used: 60, cap: 100 } });
+  assert.deepEqual((await w.by(w.ada, id, { action: "stop" }))[0], 404, "the old owner only reads on");
 
-  await goalLogGiven(second);
-  await changeGoal(actor, second, { action: "update", plan: [{ step: "Book calls", done: false }], progress: "Booked 3" });
-  await setGoalApproval(actor, "Send the email?");
-  await w.by(w.bob, second, { action: "pause" });
-  assert.equal((await w.seen(w.bob, second)).earlier, first, "whatever else is saved");
-
-  // Each goal leads to the one right before it.
-  const { id: third, actor: last } = await handOver(second, w.bob, w.cleo);
-  await changeGoal(last, third, { action: "finish", result: "Ten calls" });
-  assert.equal((await w.seen(w.cleo, third)).earlier, second);
-  assert.ok(!("earlier" in await w.seen(w.cleo, second)));
-  await w.by(w.ada, first, { action: "people", memberIds: [] });
-  assert.ok(!("earlier" in await w.seen(w.bob, second)), "Bob can no longer open it");
-  await w.by(w.ada, first, { action: "visibility", visibility: "org" });
-  assert.equal((await w.seen(w.bob, second)).earlier, first, "the whole team can");
+  // It can go round and come back.
+  await w.by(w.bob, id, { action: "offer", memberId: ids.ada });
+  assert.deepEqual(await w.by(w.ada, id, { action: "accept" }), [200, undefined]);
+  assert.partialDeepStrictEqual(await w.stored(id), { ownerUserId: w.ada, chat: { channelId: actor.threadId } });
 });
 
 test("without credits left, taking over needs a new cap and changes nothing before it has one", async t => {
@@ -836,18 +809,17 @@ test("without credits left, taking over needs a new cap and changes nothing befo
   await w.spend(row, 103);
   await w.by(w.ada, row.id, { action: "offer", memberId: w.ids.bob });
   const before = await w.stored(row.id);
-  for (const accept of [{ action: "accept" }, { action: "accept" }]) assert.deepEqual(await w.by(w.bob, row.id, accept), [400, "goal_cap_too_low"]);
+  for (const accept of [{ action: "accept" }, { action: "accept", capCredits: 103 }]) assert.deepEqual(await w.by(w.bob, row.id, accept), [400, "goal_cap_too_low"]);
   for (const capCredits of [0, -5, 1.5]) assert.deepEqual(await w.by(w.bob, row.id, { action: "accept", capCredits }), [400, "invalid_input"]);
   assert.deepEqual(await w.stored(row.id), before);
   assert.deepEqual((await w.seen(w.bob, row.id)).offer, { name: "Bob" });
   assert.equal((await w.list()).body.goals.length, 1);
   const events = captureProductEvents(t);
-  const response = await change(new Request("http://localhost", { method: "PATCH", body: JSON.stringify({ action: "accept", capCredits: 50 }) }),
+  const response = await change(new Request("http://localhost", { method: "PATCH", body: JSON.stringify({ action: "accept", capCredits: 150 }) }),
     { params: Promise.resolve({ orgId: w.orgId, goalId: row.id }) });
-  const { goalId } = await response.json() as { goalId: string };
+  assert.equal(response.status, 200);
   assert.equal((await events.next()).properties.action, "accept");
-  assert.deepEqual((await w.seen(w.bob, goalId)).credits, { used: 0, cap: 50, checksLeft: 0 });
-  assert.equal((await w.stored(row.id)).status, "cancelled");
+  assert.partialDeepStrictEqual((await w.seen(w.bob, row.id)).credits, { used: 103, cap: 150 });
 });
 
 test("an admin reads and takes over the unfinished web goal of someone who left the team, and only until they are back", async t => {
@@ -857,11 +829,12 @@ test("an admin reads and takes over the unfinished web goal of someone who left 
   await db.update(tables.user).set({ name: "Dan" }).where(eq(tables.user.id, dan));
   // What Cleo and Ada are in another team never counts in this one.
   await db.insert(tables.member).values([[w.orgId, dan], [elsewhere, eve], [elsewhere, w.cleo], [elsewhere, w.ada]].map(([organizationId, userId]) => ({ id: `m-${organizationId}-${userId}`, organizationId, userId, role: "admin" })));
-  const { row: { id }, actor } = await w.begin("Hire a cook", "personal", []);
+  const { row, actor } = await w.begin("Hire a cook", "personal", []), { id } = row;
   await changeGoal(actor, id, { action: "update", plan, progress: "Booked 2", waitingFor: "Which day?" });
   await w.spend({ id, chatId: (await w.stored(id)).chatId }, 60);
   const [source] = await db.insert(tables.eventSource).values({ organizationId: w.orgId, kind: "webhook", name: "Orders", webhookAuthMode: "hmac_sha256", webhookSecretSealed: "sealed" }).returning();
-  await db.insert(tables.eventHandler).values({ organizationId: w.orgId, sourceId: source.id, reminderId: id, title: "Orders", instruction: "", createdByUserId: w.ada, match: { status: ["open"] } });
+  const watch = await transaction(tx => eventTask(tx, row, source.id, { title: "Orders", instruction: "Look" }));
+  await db.insert(tables.eventHandler).values({ organizationId: w.orgId, sourceId: source.id, reminderId: watch, title: "Orders", instruction: "", createdByUserId: w.ada, match: { status: ["open"] } });
   await db.insert(tables.chatStateCache).values({ keyPrefix: "web", cacheKey: `goal-grants:${id}:${w.ada}:${actor.threadId}`, value: '["account"]', expiresAt: new Date(Date.now() + 60_000) });
   const ended = await w.begin("Rent a van", "personal", []), slack = await w.goal(w.ada, "Secret raise");
   await changeGoal(ended.actor, ended.row.id, { action: "finish", result: "Secret result" });
@@ -908,24 +881,17 @@ test("an admin reads and takes over the unfinished web goal of someone who left 
   assert.deepEqual(both.map(result => result.ok).sort(), [false, true], "two admins at the same moment");
   assert.equal((await events.next()).properties.action, "take_over");
   const [first, second, name] = both[0].ok ? [w.bob, dan, "Bob"] : [dan, w.bob, "Dan"];
-  const goals = await db.query.reminder.findMany({ where: { organizationId: w.orgId, createdByUserId: { in: [w.bob, dan] } }, with: { chat: true } });
-  assert.equal(goals.length, 1);
-  const [next] = goals, entry = next.board!.log.at(-1)!;
+  const next = await w.stored(id), entry = next.board.log.at(-1)!;
   assert.equal(entry.text, `${name} took this goal over after Ada left the team.`);
-  assert.partialDeepStrictEqual(next, { title: "Hire a cook", instruction: "Ten confirmed calls", createdByUserId: first, status: "active", visibility: "personal", capMicros: BigInt(40 * credit),
-    board: { plan, progress: "Booked 2", log: [...before.board!.log, entry] } });
-  assert.deepEqual(Object.keys(JSON.parse(JSON.stringify(next.board))).sort(), ["log", "plan", "progress", "takenFrom", "takenOver"], "nothing that waited for Ada comes along");
-  assert.equal(next.chat!.threadRootId, `m-${w.orgId}-${first}`);
-  assert.deepEqual(await db.query.eventHandler.findMany({ where: { organizationId: w.orgId } }), []);
-  assert.deepEqual(await db.query.chatStateCache.findMany({ where: { keyPrefix: "web", cacheKey: { like: `goal-%:${next.id}%` } } }), [], "no account is approved");
-
-  assert.partialDeepStrictEqual(await w.seen(first, id), { state: "stopped", access: "participant", conversation: actor.threadId });
-  assert.equal((await w.seen(first, next.id)).earlier, id);
-  assert.ok(!("takeOver" in await w.seen(first, id)));
-  w.as(second);
-  for (const goal of [id, next.id]) assert.equal((await w.read(goal)).status, 404, "the goal has ended, and the new one is personal");
+  assert.partialDeepStrictEqual(next, { title: "Hire a cook", instruction: "Ten confirmed calls", ownerUserId: first, status: "active", visibility: "personal", capMicros: BigInt(100 * credit),
+    chat: { threadRootId: `m-${w.orgId}-${first}` }, board: { plan, progress: "Booked 2", log: [...before.board.log, entry] } });
+  assert.deepEqual(await db.query.chatStateCache.findMany({ where: { keyPrefix: "web", cacheKey: { like: `goal-%:${id}%` } } }), [], "no account is approved");
+  const taken = await w.seen(first, id);
+  assert.partialDeepStrictEqual(taken, { mine: true, state: "waiting", access: "owner", people: [], credits: { used: 60, cap: 100 } });
+  assert.ok(!("takeOver" in taken));
+  await hidden(second);
   await rejoin();
-  assert.equal((await w.seen(first, id)).conversation, actor.threadId, "also after the old owner is back");
+  await hidden(w.ada);
 });
 
 test("someone who left the team and came back finds their unfinished web goal paused and goes on with it", async t => {
@@ -948,11 +914,10 @@ test("someone who left the team and came back finds their unfinished web goal pa
   assert.deepEqual(await w.stored(id), before);
 
   assert.equal((await w.by(w.ada, id, accept))[0], 200);
-  const next = (await db.query.reminder.findMany({ where: { organizationId: w.orgId, status: "active" }, with: { chat: true } }))[0]!;
-  assert.partialDeepStrictEqual(next, { title: "Hire a cook", createdByUserId: w.ada, capMicros: BigInt(40 * credit), chat: { threadRootId: memberId } });
-  assert.equal(next.board!.log.at(-1)!.text, "Ada came back to the team and continued this goal.");
-  assert.partialDeepStrictEqual(await w.seen(w.ada, id), { state: "stopped", conversation: actor.threadId });
-  assert.partialDeepStrictEqual(await w.seen(w.ada, next.id), { mine: true, state: "active", earlier: id });
+  const next = await w.stored(id);
+  assert.partialDeepStrictEqual(next, { title: "Hire a cook", ownerUserId: w.ada, capMicros: BigInt(100 * credit), chat: { threadRootId: memberId } });
+  assert.equal(next.board.log.at(-1)!.text, "Ada came back to the team and continued this goal.");
+  assert.partialDeepStrictEqual(await w.seen(w.ada, id), { mine: true, state: "active", credits: { used: 60, cap: 100 } });
   assert.deepEqual(await w.by(w.ada, id, accept), [409, "conflict"], "once");
 });
 
@@ -969,10 +934,10 @@ test("an admin finds every goal that waits longer than a day, and private ones o
     const memberId = `m-${w.orgId}-${userId}`;
     const actor: GoalActor = { app: "web", organizationId: w.orgId, memberId, userId, threadId: webConversationThreadId(memberId, "goal-" + randomUUID()) };
     const row = await startGoal(actor, { title, instruction: "Secret criteria", plan: ["Secret step"], capMicros: BigInt(100 * credit) });
-    if (visibility === "org") await db.update(tables.reminder).set({ visibility }).where(eq(tables.reminder.id, row.id));
+    if (visibility === "org") await db.update(tables.goal).set({ visibility }).where(eq(tables.goal.id, row.id));
     return { actor, row };
   };
-  const checks = (row: { id: string }, hours: number) => db.update(tables.reminder).set({ nextRunAt: new Date(ago(-hours)) }).where(eq(tables.reminder.id, row.id));
+  const checks = (row: { id: string }, hours: number) => moveGoalCheck(row.id, new Date(ago(-hours)));
 
   // Started in another order than the one they are listed in, whichever way it is read.
   const long = await w.goal(w.ada, "Waits 30 hours", "COPEN");
@@ -1032,8 +997,8 @@ test("an admin finds every goal that waits longer than a day, and private ones o
 test("the team view keeps the 100 goals that ended last and all others", async t => {
   const w = await workspace(t);
   const { row } = await w.goal(w.bob, "Still active", "DBOB");
-  await db.insert(tables.reminder).values(Array.from({ length: 101 }, (_, i) => ({
-    ...row, id: randomUUID(), title: "Closed " + i, nextRunAt: null, updatedAt: new Date(Date.now() - i * 1000), status: i % 2 ? "completed" as const : "cancelled" as const,
+  await db.insert(tables.goal).values(Array.from({ length: 101 }, (_, i) => ({
+    ...row, id: randomUUID(), title: "Closed " + i, updatedAt: new Date(Date.now() - i * 1000), status: i % 2 ? "completed" as const : "stopped" as const,
   })));
   w.as(w.bob);
   const { goals } = (await w.scope<TeamGoals>("team")).body;
@@ -1116,19 +1081,19 @@ test("while Slack does not answer in time, the lists load and channel goals of o
 
 test("the page estimates the checks that are left from the goal's own latest ones, and only its owner sees what the talk cost", async t => {
   const w = await shared(t), { row } = await w.begin();
-  await db.update(tables.reminder).set({ capMicros: BigInt(2400 * credit) }).where(eq(tables.reminder.id, row.id));
+  await db.update(tables.goal).set({ capMicros: BigInt(2400 * credit) }).where(eq(tables.goal.id, row.id));
   const credits = async (user = w.ada) => (await w.seen(user, row.id)).credits;
   assert.deepEqual(await credits(), { used: 0, cap: 2400, checksLeft: 4 });
   for (const cost of [900, 100, 200]) await w.spend(row, cost);
   // None of them has ended yet.
   assert.deepEqual(await credits(), { used: 1200, cap: 2400, checksLeft: 2 });
-  const runs = await db.query.reminderOccurrence.findMany({ where: { reminderId: row.id }, orderBy: { scheduledAt: "asc" } });
+  const runs = await db.query.reminderOccurrence.findMany({ where: { reminder: { goalId: row.id } }, orderBy: { scheduledAt: "asc" } });
   await db.insert(tables.message).values(runs.map(({ messageId }) => ({ id: randomUUID(), turnId: messageId!, organizationId: w.orgId, chatId: row.chatId!, parts: [], role: "assistant" as const, status: "done", finishedAt: new Date() })));
   assert.deepEqual(await credits(), { used: 1200, cap: 2400, checksLeft: 1 }, "use the highest completed check, even when the others are cheaper");
   await w.spend(row, 300);
-  const [last] = await db.query.reminderOccurrence.findMany({ where: { reminderId: row.id }, orderBy: { scheduledAt: "desc" }, limit: 1 });
+  const [last] = await db.query.reminderOccurrence.findMany({ where: { reminder: { goalId: row.id } }, orderBy: { scheduledAt: "desc" }, limit: 1 });
   await db.insert(tables.message).values({ id: randomUUID(), turnId: last!.messageId!, organizationId: w.orgId, chatId: row.chatId!, parts: [], role: "assistant", status: "done", finishedAt: new Date() });
-  await db.update(tables.reminder).set({ capMicros: BigInt(2500 * credit) }).where(eq(tables.reminder.id, row.id));
+  await db.update(tables.goal).set({ capMicros: BigInt(2500 * credit) }).where(eq(tables.goal.id, row.id));
   assert.deepEqual(await credits(), { used: 1500, cap: 2500, checksLeft: 2 }, "the oldest check has dropped out and the reference is higher than the last three");
   await db.insert(tables.message).values({ id: randomUUID(), turnId: last!.messageId!, organizationId: w.orgId, chatId: row.chatId!, parts: [], role: "assistant", status: "done", costMicrosUsd: 30 * credit });
   assert.deepEqual(await credits(), { used: 1500, cap: 2500, checksLeft: 2, talk: 30 });
@@ -1137,11 +1102,11 @@ test("the page estimates the checks that are left from the goal's own latest one
 
 test("the goal check estimate counts a continuation on the same check, with no change to the cap or spend", async t => {
   const w = await shared(t), { row } = await w.begin();
-  const cap = (n: number) => db.update(tables.reminder).set({ capMicros: BigInt(n * credit) }).where(eq(tables.reminder.id, row.id));
+  const cap = (n: number) => db.update(tables.goal).set({ capMicros: BigInt(n * credit) }).where(eq(tables.goal.id, row.id));
   const credits = async () => (await w.seen(w.ada, row.id)).credits;
   await cap(1237);
   await w.spend(row, 322);
-  const run = await db.query.reminderOccurrence.findFirst({ where: { reminderId: row.id } });
+  const run = await db.query.reminderOccurrence.findFirst({ where: { reminder: { goalId: row.id } } });
   const base = { organizationId: w.orgId, chatId: row.chatId!, parts: [], role: "assistant" as const, status: "done" as const };
   await db.insert(tables.message).values({ ...base, id: randomUUID(), turnId: run!.messageId!, finishedAt: new Date() });
   assert.deepEqual(await credits(), { used: 322, cap: 1237, checksLeft: 1 }, "915 remaining does not promise two more checks");

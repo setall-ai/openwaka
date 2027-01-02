@@ -206,13 +206,13 @@ export async function tellRunCreator(segmentId: string, { ran, message }: { ran:
         chat: { columns: { platform: true, channelId: true, threadRootId: true } },
         turn: { columns: { parts: true }, with: {
           createdBy: { columns: { id: true, email: true, locale: true } },
-          occurrence: { columns: { id: true, reminderId: true, trigger: true }, with: { reminder: { columns: { capMicros: true, status: true } } } },
+          occurrence: { columns: { id: true, reminderId: true, trigger: true }, with: { reminder: { columns: { goalId: true, status: true } } } },
         } },
       },
     });
     const { createdBy: creator, occurrence } = run?.turn ?? {};
     const reason = run?.error;
-    if (!reason || run.chat.platform !== "slack" || run.chat.channelId.startsWith("D") || !creator || !occurrence || occurrence.reminder.capMicros != null) return;
+    if (!reason || run.chat.platform !== "slack" || run.chat.channelId.startsWith("D") || !creator || !occurrence || occurrence.reminder.goalId) return;
     const { organizationId } = run;
     const [channelId] = run.chat.channelId.split(":");
     const cause = reason.startsWith("slack_") ? await causeOf(reason, organizationId, channelId!) : null;

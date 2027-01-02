@@ -1,6 +1,6 @@
 import { detachMemberApps } from "./app-subscriptions";
 import {
-  webhookTargets, collectScopedMemoryKeys, db, deleteConnections, deleteNextStepActionsForSlackOrg, deleteObjectKeys, deletePrefixObjects, GOAL_PLAN_PREFIX, GOAL_START_PREFIX, keepChargeRows, lockDepartingMembers, SLACK_INVITATION_PREFIX, SLACK_PURGE_PREFIX, tables, transaction,
+  webhookTargets, collectScopedMemoryKeys, db, deleteConnections, deleteNextStepActionsForSlackOrg, deleteObjectKeys, deletePrefixObjects, dropHeldGoalEvents, GOAL_PLAN_PREFIX, GOAL_START_PREFIX, keepChargeRows, lockDepartingMembers, SLACK_INVITATION_PREFIX, SLACK_PURGE_PREFIX, tables, transaction,
   withDeletionLock, type BlobStore, type Database, type SlackPurgeJob,
 } from "@waka/db";
 import { and, asc, eq, inArray, isNotNull, like, lte, ne, notExists, or, sql, type SQL } from "drizzle-orm";
@@ -153,7 +153,7 @@ async function deleteSlackRows(tx: Database, job: SlackPurgeJob, otherWorkspace:
 
   const chats = purgedChats(organizationId, memberIds, otherWorkspace);
   const chatIds = tx.select({ id: chat.id }).from(chat).where(chats);
-  // Memory tasks and goals cannot exist without their chat (reminder_execution_mode_check, reminder_goal_check).
+  // Memory tasks and goals cannot exist without their chat (reminder_execution_mode_check, goal_chat_fkey). A goal takes its tasks with it.
   // Other tasks stay, cancelled, without one.
   const removed = and(eq(reminder.organizationId, organizationId), or(
     and(eq(reminder.visibility, "personal"), inArray(reminder.createdByUserId, userIds)),
@@ -163,6 +163,7 @@ async function deleteSlackRows(tx: Database, job: SlackPurgeJob, otherWorkspace:
   await tx.delete(chatStateCache).where(and(
     inArray(chatStateCache.keyPrefix, [GOAL_PLAN_PREFIX, GOAL_START_PREFIX]), inArray(chatStateCache.cacheKey, tx.select({ id: reminder.id }).from(reminder).where(removed)),
   ));
+  await dropHeldGoalEvents(tx, inArray(tables.goal.chatId, chatIds));
   await tx.delete(reminder).where(removed);
   const cancelled = tx.select({ id: reminder.id }).from(reminder).where(and(eq(reminder.organizationId, organizationId), inArray(reminder.chatId, chatIds)));
   await tx.delete(reminderToolConsent).where(inArray(reminderToolConsent.reminderId, cancelled));

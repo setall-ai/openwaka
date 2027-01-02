@@ -1,6 +1,5 @@
-import { createHash } from "node:crypto";
 import { db, mayTakeOver, parseWebThreadId, tables, webConversationThreadId, type GoalRow } from "@waka/db";
-import { and, eq, isNotNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 
 import { conversationPath, webTask } from "../../lib/jobs";
 import type { Locale } from "../../lib/locale";
@@ -8,7 +7,7 @@ import type { SessionIdentity } from "./identity";
 import type { MemberAuth } from "./tool-support";
 import type { WebMember } from "./web-member";
 
-const { chat, chatParticipant: grant, member, reminder, user } = tables;
+const { chat, chatParticipant: grant, goal, member, user } = tables;
 
 /** A short ID always names the speaker's own conversation. A colleague opens a goal by its full address. Null without access. */
 export async function resolveWebConversation(speaker: WebMember, id: unknown) {
@@ -22,7 +21,7 @@ export async function resolveWebConversation(speaker: WebMember, id: unknown) {
   return room && { threadId: String(id), room };
 }
 
-/** The audience of a goal that the whole team can read. Anyone in the team counts, so people who join later need no new consent. */
+/** Who reads a shared goal: the whole team, or the people its owner added. */
 export const TEAM_AUDIENCE = "team";
 
 /**
@@ -34,11 +33,11 @@ export const TEAM_AUDIENCE = "team";
 export async function webGoalRoom(speaker: SessionIdentity, threadId: string) {
   const web = parseWebThreadId(threadId);
   if (!web?.conversation || !speaker.memberId || !speaker.userId) return null;
-  const rows = await db.select({ id: reminder.id, status: reminder.status, visibility: reminder.visibility, chatId: chat.id, owner: user.name,
-    ownerId: member.id, memberId: grant.memberId, since: grant.createdAt, takeOver: mayTakeOver({ organizationId: speaker.orgId, userId: speaker.userId }) })
-    .from(chat).innerJoin(reminder, and(eq(reminder.chatId, chat.id), eq(reminder.organizationId, chat.organizationId), isNotNull(reminder.capMicros)))
-    .innerJoin(user, eq(user.id, reminder.createdByUserId)).leftJoin(grant, eq(grant.chatId, chat.id))
-    .leftJoin(member, and(eq(member.id, chat.threadRootId), eq(member.userId, reminder.createdByUserId), eq(member.organizationId, chat.organizationId)))
+  const rows = await db.select({ id: goal.id, status: goal.status, visibility: goal.visibility, chatId: chat.id, owner: user.name,
+    ownerId: member.id, memberId: grant.memberId, takeOver: mayTakeOver({ organizationId: speaker.orgId, userId: speaker.userId }) })
+    .from(chat).innerJoin(goal, eq(goal.chatId, chat.id))
+    .innerJoin(user, eq(user.id, goal.ownerUserId)).leftJoin(grant, eq(grant.chatId, chat.id))
+    .leftJoin(member, and(eq(member.id, chat.threadRootId), eq(member.userId, goal.ownerUserId), eq(member.organizationId, chat.organizationId)))
     .where(and(eq(chat.platform, "web"), eq(chat.organizationId, speaker.orgId), eq(chat.threadRootId, web.memberId), eq(chat.channelId, threadId),
       sql`exists (select 1 from member speaker where speaker.id = ${speaker.memberId} and speaker."organizationId" = ${speaker.orgId}
         and speaker."userId" = ${speaker.userId})`))
@@ -48,20 +47,13 @@ export async function webGoalRoom(speaker: SessionIdentity, threadId: string) {
   const { id, chatId, owner, ownerId } = rows[0], team = rows[0].visibility === "org";
   // The scheduler pauses the goal when its next check is due. Nobody can decide anything in it before that either.
   const status = !ownerId && rows[0].status === "active" ? "paused" : rows[0].status;
-  // The owner's consent to use a personal account covers these readers only.
-  const audience = team ? TEAM_AUDIENCE : createHash("sha256").update(JSON.stringify(rows.map(r => [r.memberId, r.since]))).digest("hex");
-  return { id, status, chatId, owner, participant, team, audience, memberIds: [ownerId, ...rows.map(row => row.memberId)].filter(memberId => memberId !== null) };
-}
-
-/** A check can wait for approval while its owner adds readers. Recheck the live room before each private read. */
-export async function webGoalReportsPrivately(speaker: SessionIdentity, attrs: Record<string, unknown>) {
-  return !attrs.webAudience && attrs.goalReportsPrivately === "true" && !await webGoalRoom(speaker, String(attrs.webThreadId));
+  return { id, status, chatId, owner, participant, team, audience: team ? TEAM_AUDIENCE : "people", memberIds: [ownerId, ...rows.map(row => row.memberId)].filter(memberId => memberId !== null) };
 }
 
 /** A goal conversation holds one goal, from the approved start on. */
-export const webGoal = async (threadId: string): Promise<Pick<GoalRow, "id" | "status" | "createdByUserId" | "board"> | undefined> => db.query.reminder.findFirst({
-  where: { chat: { platform: "web", channelId: threadId }, capMicros: { isNotNull: true } },
-  columns: { id: true, status: true, createdByUserId: true, board: true },
+export const webGoal = async (threadId: string): Promise<Pick<GoalRow, "id" | "chatId" | "status" | "pausedFor" | "ownerUserId" | "postTo" | "board"> | undefined> => db.query.goal.findFirst({
+  where: { chat: { platform: "web", channelId: threadId } },
+  columns: { id: true, chatId: true, status: true, pausedFor: true, ownerUserId: true, postTo: true, board: true },
 });
 
 /** The page with this conversation. Before a goal starts, its plan waits on the page of a new goal. */

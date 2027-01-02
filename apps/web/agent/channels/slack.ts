@@ -104,7 +104,7 @@ import {
 import { NEXT_STEP_ACTION_AUTH_ATTRS } from "../lib/next-step-dispatch";
 import { answerScheduledBudget, hasOpenCard, hasScheduledCard, messageScheduledBudget, scheduledOutcome, showScheduledBudget, stepReview } from "../lib/scheduled-budget";
 import { scheduledSessionAddress } from "../lib/scheduled-run";
-import { goalReplyAuth, goalWakeIssuerPrefix, isGoalWake } from "../lib/goal-auth";
+import { goalWakeIssuerPrefix, isGoalWake } from "../lib/goal-auth";
 import { sharedSlackThread, slackMemberAuth, slackDeliveryTarget, slackSessionAddress, verifySlackScheduledRun } from "../lib/slack-auth";
 import { observeSlackMessage } from "../lib/slack-cover";
 import { slackEventMessage } from "../lib/slack-event-access";
@@ -673,12 +673,12 @@ async function postOpening(ctx: ChannelEventContext<SlackEventContext>, tool: st
   }
 }
 
-async function scheduledDelivery(ctx: SlackDelivery, segmentId: string, deliveryAuth = ctx.session.auth) {
+async function scheduledDelivery(ctx: SlackDelivery, segmentId: string) {
   const auth = ctx.session.auth.current;
   const target = slackDeliveryTarget(auth?.attributes, ctx.channel.slack);
   if (!auth || !target || auth.attributes.slackTeamId !== ctx.channel.state.installationTeamId) throw new Error("slack_thread_unavailable");
   await verifySlackScheduledRun(sessionIdentity({ current: auth }), segmentId, target.id, ctx.channel.state.installationTeamId, auth.attributes.eventRunId);
-  const room = await chatAudience(deliveryAuth);
+  const room = await chatAudience(ctx.session.auth);
   return {
     recipient: await requireScheduledSlackAudience({ current: auth }, room),
     internal: teamAudience(room.audience),
@@ -1531,8 +1531,7 @@ const slack = slackChannel({
         const { eventRunId } = auth.attributes;
         if (typeof eventRunId === "string" && !await eventRunLive(eventRunId, segmentId)) return;
         try {
-          const deliveryAuth = goalReplyAuth(ctx.session.auth, ctx.view, scope?.turnId ?? ctx.session.turn.id);
-          const { recipient, internal, externalRoom } = await scheduledDelivery(ctx, segmentId, deliveryAuth);
+          const { recipient, internal, externalRoom } = await scheduledDelivery(ctx, segmentId);
           await recordScheduledOutcome(segmentId, undefined, true);
           if (recipient) {
             const turnId = scope?.turnId ?? ctx.session.turn.id;

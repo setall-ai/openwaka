@@ -5,7 +5,7 @@ import { preferredPlatform } from "../../lib/integration-platforms";
 import { scheduledTurn } from "./turn";
 import { captureProductEvent } from "../../lib/analytics/product-server";
 import { agentActor, agentDimensions, rejectedApproval } from "../lib/product-events";
-import { chatAudience, connectorRoom, interactiveSlackRoom, sharedTeamsChat, teamAudience, teamRefusal, verifiedInteractiveChat } from "../lib/chat-audience";
+import { chatAudience, connectorRoom, interactiveSlackRoom, sharedTeamsChat, teamAudience, teamRefusal, verifiedInteractiveChat, goalHasReaders } from "../lib/chat-audience";
 import { logOomolFailure } from "../../lib/upstream-events";
 import {
   findOrganizationOAuthConfig,
@@ -56,7 +56,6 @@ import { formatProviderName } from "../lib/connected-summary";
 import { adminNames, namesOf } from "../lib/runtime-capabilities";
 import { ACCOUNT_NEEDS_APPROVAL, goalMayUse } from "../lib/goals";
 import { isGoalWake } from "../lib/goal-auth";
-import { webGoalReportsPrivately } from "../lib/web-conversation";
 import { chatConnectionAccounts } from "../lib/connector-accounts";
 import { accountTools, connectorToolCatalog, lockManagedAccount, policyMetric } from "../../lib/api/connector-tools";
 import { reviewAgain } from "../lib/approval-follow-up";
@@ -412,10 +411,10 @@ export async function visibleConnectorAccounts(auth: MemberAuth, provider?: stri
   }
   if (!isGoalWake(auth.current)) return auth.current?.attributes.webAudience ? visible.filter(account => !isBorrowed(account)) : visible;
   // The conversation's personal-account consent never grants a goal access. A check can wait days for an answer, and the
-  // owner may share the goal meanwhile, so one that began alone looks again.
-  const { goalId } = auth.current!.attributes;
+  // owner may share the goal meanwhile, so this looks again each time.
+  const { goalId, webThreadId } = auth.current!.attributes;
   const othersRead = auth.current!.authenticator === "waka-web"
-    ? !await webGoalReportsPrivately(await requireMember(auth), auth.current!.attributes)
+    ? await goalHasReaders(await requireMember(auth), String(webThreadId))
     : audience !== "direct";
   return visible.filter(account => goalMayUse(goalId, account, othersRead));
 }

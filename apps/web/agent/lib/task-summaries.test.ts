@@ -678,7 +678,7 @@ test("creator leaving pauses personal tasks silently and pauses team tasks with 
   assert.equal(posts.length, 0);
   const combined = await runScheduledTaskSummaries({ now, summaryTeams, departedIds });
   assert.equal(combined.departedPaused, 51);
-  const untouched = await db.query.reminder.findFirst({ where: { id: goal.id } });
+  const untouched = await db.query.goal.findFirst({ where: { id: goal.id } });
   assert.deepEqual([untouched?.status, untouched?.board], ["active", goal.board]);
   assert.equal(posts.length, 1);
   assert.match(posts[0]!.text, /52 team automations/);

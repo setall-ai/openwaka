@@ -407,7 +407,7 @@ test("a goal's question is listed until the goal waits on a card, which the appr
   const actor: GoalActor = { app: "slack", organizationId: w.orgId, userId: w.ada, memberId: `m-${w.orgId}-${w.ada}`, teamId: slackTeamId, threadId: "CBUY:100.1" };
   const goal = await startGoal(actor, { title: "Buy laptops", instruction: "Ten laptops", capMicros: BigInt(1_000_000), plan: ["Compare"] });
   assert.deepEqual(await w.waiting(), []);
-  await db.update(tables.reminder).set({ board: { ...goal.board!, waitingFor: "Is the budget 20,000 or 30,000?" } }).where(eq(tables.reminder.id, goal.id));
+  await db.update(tables.goal).set({ board: { ...goal.board, waitingFor: "Is the budget 20,000 or 30,000?" } }).where(eq(tables.goal.id, goal.id));
   assert.deepEqual((await w.waiting()).map(({ href, title, question, direct, room }) => ({ href, title, question, direct, room })),
     [{ href: "/goals/" + goal.id, title: "Buy laptops", question: "Is the budget 20,000 or 30,000?", direct: false, room: "buying" }]);
   assert.deepEqual((await w.read()).body.connected, ["slack"]);
@@ -545,24 +545,24 @@ test("unified-goals routes web goal waiting items to side chat and Slack questio
     teamsConversationId: "19:room@thread.v2;messageid=root",
     teamsReplyToId: "root",
   })!.channelId;
-  await db.update(tables.reminder)
-    .set({ board: { ...teamsGoal.row.board!, postTo: teamsPostTo, waitingFor: "Approve in Teams?", waitingSince: new Date().toISOString() } as typeof teamsGoal.row.board })
-    .where(eq(tables.reminder.id, teamsGoal.row.id));
+  await db.update(tables.goal)
+    .set({ postTo: teamsPostTo, board: { ...teamsGoal.row.board, waitingFor: "Approve in Teams?", waitingSince: new Date().toISOString() } })
+    .where(eq(tables.goal.id, teamsGoal.row.id));
   await w.card({ channel: "web", title: "Teams approval card?", direct: false, room: null, url: "/goals/" + teamsGoal.row.id });
 
   // 4. Slack public channel goal (verified accessible)
   const slackPubActor: GoalActor = { app: "slack", organizationId: w.orgId, userId: w.ada, memberId: `m-${w.orgId}-${w.ada}`, teamId: slackTeamId, threadId: "CPUB:1700000001.000100" };
   const slackPubGoal = await startGoal(slackPubActor, { title: "Slack public goal", instruction: "Track", capMicros: BigInt(1000), plan: ["Step"] });
-  await db.update(tables.reminder)
-    .set({ board: { ...slackPubGoal.board!, waitingFor: "Confirm Slack public?", waitingSince: new Date().toISOString() } as typeof slackPubGoal.board })
-    .where(eq(tables.reminder.id, slackPubGoal.id));
+  await db.update(tables.goal)
+    .set({ board: { ...slackPubGoal.board, waitingFor: "Confirm Slack public?", waitingSince: new Date().toISOString() } })
+    .where(eq(tables.goal.id, slackPubGoal.id));
 
   // 5. Slack private channel goal where owner is no longer in channel (must not expose channel name or permalink)
   const slackPrivActor: GoalActor = { app: "slack", organizationId: w.orgId, userId: w.ada, memberId: `m-${w.orgId}-${w.ada}`, teamId: slackTeamId, threadId: "CPRIV:1700000002.000200" };
   const slackPrivGoal = await startGoal(slackPrivActor, { title: "Slack private goal", instruction: "Track", capMicros: BigInt(1000), plan: ["Step"] });
-  await db.update(tables.reminder)
-    .set({ board: { ...slackPrivGoal.board!, waitingFor: "Confirm Slack private?", waitingSince: new Date().toISOString() } as typeof slackPrivGoal.board })
-    .where(eq(tables.reminder.id, slackPrivGoal.id));
+  await db.update(tables.goal)
+    .set({ board: { ...slackPrivGoal.board, waitingFor: "Confirm Slack private?", waitingSince: new Date().toISOString() } })
+    .where(eq(tables.goal.id, slackPrivGoal.id));
 
   // With unified-goals OFF: all goal questions and web approvals stay on /goals/{id}
   const offItems = await w.waiting();

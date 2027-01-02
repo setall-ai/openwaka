@@ -1097,12 +1097,6 @@ function UnifiedGoalsContent() {
           }
           onClose={closeModal}
           onListChanged={reloadAll}
-          onReplaced={(newId) =>
-            setUrlParams((params) => {
-              params.set("goal", newId);
-              if (params.get("chat") === openGoalId) params.set("chat", newId);
-            }, "replace")
-          }
           onToggleComplete={async (goal: GoalDetail, complete: boolean) => {
             await mutateGoalCompletion(goal, complete);
           }}
@@ -1154,12 +1148,6 @@ function UnifiedGoalsContent() {
           }}
           onClose={closeSideChat}
           onGoalUpdated={reloadAll}
-          onReplaced={(newId) =>
-            setUrlParams((params) => {
-              if (params.get("goal") === openChatGoalId) params.set("goal", newId);
-              params.set("chat", newId);
-            }, "replace")
-          }
         />
       ) : null}
 

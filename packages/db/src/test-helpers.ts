@@ -1,7 +1,7 @@
 import type { TestContext } from "node:test";
 import type { PoolClient } from "pg";
 import * as tables from "./schema";
-import { inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 // Test-only helpers. Do not export from index.ts.
 import { randomUUID } from "node:crypto";
 
@@ -118,4 +118,23 @@ export async function behindTransactionPooler(t: TestContext) {
       "SELECT count(*)::int AS held FROM pg_locks WHERE locktype = 'advisory' AND pid = ANY($1)", [pids]);
     return rows[0]!.held;
   };
+}
+
+/** A goal with its conversation and the earliest time one of its tasks runs. */
+export async function storedGoal(id: string) {
+  const row = await db.query.goal.findFirst({ where: { id }, with: { chat: true } });
+  if (!row) throw new Error("No such goal: " + id);
+  const times = await db.query.reminder.findMany({ where: { goalId: id, status: "active", nextRunAt: { isNotNull: true } }, columns: { nextRunAt: true }, orderBy: { nextRunAt: "asc" }, limit: 1 });
+  return { ...row, nextRunAt: row.status === "active" ? times[0]?.nextRunAt ?? null : null };
+}
+
+/** Give a goal's own next check another time. */
+export async function moveGoalCheck(goalId: string, at: Date) {
+  await db.update(tables.reminder).set({ status: "active", localStart: at, nextRunAt: at }).where(and(eq(tables.reminder.goalId, goalId), eq(tables.reminder.kind, "once")));
+}
+
+/** Let the runs of a goal that were started end, so the next one may start. */
+export async function endGoalRuns(goalId: string) {
+  await db.execute(sql`UPDATE message m SET status = 'done', "finishedAt" = now() FROM reminder t JOIN reminder_occurrence o ON o."reminderId" = t.id
+    WHERE t."goalId" = ${goalId} AND m."turnId" = o."messageId" AND m.role = 'assistant' AND m.status = 'unknown'`);
 }

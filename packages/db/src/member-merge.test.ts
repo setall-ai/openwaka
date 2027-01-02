@@ -20,7 +20,7 @@ test("every reference to a user or membership is merged or has a reason not to b
   `, "objects");
   // mergeMember moves these.
   const merged = ["activity_item.organizationId", "activity_item.userId", "chat_participant.addedByUserId", "chat_participant.memberId", "browser_sign_in.organizationId", "browser_sign_in.userId", "connection.connectedByUserId", "connection.ownerMemberId", "connection_member_access.grantedByUserId", "connection_member_access.memberId",
-    "custom_api.createdByUserId", "custom_api.ownerMemberId", "doc.createdByUserId", "doc_member_access.grantedByUserId", "doc_member_access.memberId", "doc_version.createdByUserId", "doc_version_source.memberId", "event_handler.createdByUserId", "event_source.createdByUserId", "event_source.ownerMemberId",
+    "custom_api.createdByUserId", "custom_api.ownerMemberId", "doc.createdByUserId", "doc_member_access.grantedByUserId", "doc_member_access.memberId", "doc_version.createdByUserId", "doc_version_source.memberId", "event_handler.createdByUserId", "event_source.createdByUserId", "event_source.ownerMemberId", "goal.ownerUserId",
     "mcp_server.createdByUserId", "mcp_server.ownerMemberId", "member.userId", "message.createdByUserId", "reminder.createdByUserId", "reminder_occurrence.triggeredByUserId", "reminder_tool_consent.approvedByUserId", "reminder_tool_consent.organizationId", "skill_submission.createdByUserId"];
   // A Teams-only account that never signed in has none of these: they need a session, an admin or a linked phone.
   // Early access claims require a verified applicant email and team creation; placeholder Teams accounts cannot claim.

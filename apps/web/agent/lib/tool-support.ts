@@ -1,4 +1,4 @@
-import { db } from "@waka/db";
+import { db, runMayFinish } from "@waka/db";
 import type { z } from "zod";
 
 import { reminderChannelName, sessionIdentity } from "./identity";
@@ -9,7 +9,7 @@ import { teamsEnabled } from "../../lib/teams-config";
 import { resolveSlackChannelPolicy } from "../../lib/slack-channel-policy";
 import { slackConnectionForTeam } from "../../lib/slack-connection";
 import { readSlackRoom } from "./slack-channel-meta";
-import { goalWakeIssuerPrefix, goalWakeStatus, isGoalWake } from "./goal-auth";
+import { goalWakeIssuerPrefix, isGoalWake } from "./goal-auth";
 import { slackThreadTarget, verifySlackScheduledRun } from "./slack-auth";
 import { currentEmailLink } from "./email-auth";
 import { currentImessageLink, verifyImessageScheduledRun } from "./imessage-auth";
@@ -20,8 +20,6 @@ import { verifyWebScheduledRun } from "./web-scheduled";
 import { MEMBER_AUTHENTICATORS, verifyInteractiveWhatsapp, verifyScheduledRun } from "./whatsapp-auth";
 
 export type MemberAuth = {
-  /** Set by goalReplyAuth only for the final reply of a refused Slack check. */
-  refusedSlackGoal?: string;
   current?: {
     principalType: string;
     principalId: string;
@@ -94,11 +92,14 @@ export async function requireMember(auth: MemberAuth) {
     if (typeof attrs.threadId !== "string" || typeof attrs.scheduledSegmentId !== "string") {
       throw new Error("This scheduled run has no verified recipient.");
     }
-    if (attrs.goalId && ((auth.current?.authenticator === "waka-web" && !isGoalWake(auth.current)) || !scope.userId || !await db.query.reminderOccurrence.findFirst({
-        where: { id: String(attrs.scheduledOccurrenceId), messageId: String(attrs.scheduledTurnId), status: "executed",
-          reminder: { organizationId: scope.orgId, id: String(attrs.goalId), chatId: String(attrs.scheduledChatId),
-            createdByUserId: scope.userId, ...goalWakeStatus(auth, true), capMicros: { isNotNull: true } } }, columns: { id: true },
-      }))) throw new Error("The goal is no longer active.");
+    if (attrs.goalId) {
+      const run = (auth.current?.authenticator !== "waka-web" || isGoalWake(auth.current)) && scope.userId && await db.query.reminderOccurrence.findFirst({
+        where: { id: String(attrs.scheduledOccurrenceId), messageId: String(attrs.scheduledTurnId), status: "executed", reminder: { goal: {
+          organizationId: scope.orgId, id: String(attrs.goalId), chatId: String(attrs.scheduledChatId), ownerUserId: scope.userId } } },
+        columns: { id: true }, with: { reminder: { columns: { id: true }, with: { goal: { columns: { status: true, pausedFor: true } } } } },
+      });
+      if (!run || !runMayFinish(run.reminder.goal!)) throw new Error("The goal is no longer active.");
+    }
     if (auth.current?.authenticator === "waka-slack") {
       const recipient = await verifySlackScheduledRun(scope, attrs.scheduledSegmentId, attrs.threadId,
         typeof attrs.slackTeamId === "string" ? attrs.slackTeamId : null, attrs.eventRunId);

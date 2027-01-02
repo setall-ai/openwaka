@@ -1,4 +1,4 @@
-import { and, eq, isNotNull } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { db, memberPhotoUrl, tables } from "@waka/db";
 
 import { canCreateTeam } from "../auth/team-limit";
@@ -62,13 +62,13 @@ async function readUser(id: string) {
 }
 
 async function hasGoals({ organizationId, id }: MembershipRow, userId: string): Promise<boolean> {
-  const { chatParticipant, reminder } = tables;
+  const { chatParticipant, goal: goals } = tables;
   const [slack, web, unified, goal, joined] = await Promise.all([
     isSlackGoalsEnabled(organizationId), isWebGoalsEnabled(organizationId), isUnifiedGoalsEnabled(organizationId),
-    db.query.reminder.findFirst({ where: { organizationId, capMicros: { isNotNull: true },
-      OR: [{ createdByUserId: userId, chat: { threadRootId: id } }, { visibility: "org", chat: { platform: "web" } }] }, columns: { id: true } }),
-    db.select({ id: reminder.id }).from(chatParticipant).innerJoin(reminder, eq(reminder.chatId, chatParticipant.chatId))
-      .where(and(eq(chatParticipant.organizationId, organizationId), eq(chatParticipant.memberId, id), isNotNull(reminder.capMicros))).limit(1),
+    db.query.goal.findFirst({ where: { organizationId,
+      OR: [{ ownerUserId: userId, chat: { threadRootId: id } }, { visibility: "org", chat: { platform: "web" } }] }, columns: { id: true } }),
+    db.select({ id: goals.id }).from(chatParticipant).innerJoin(goals, eq(goals.chatId, chatParticipant.chatId))
+      .where(and(eq(chatParticipant.organizationId, organizationId), eq(chatParticipant.memberId, id))).limit(1),
   ]);
   return Boolean(goal || slack || web || unified || joined.length);
 }

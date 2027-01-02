@@ -1840,12 +1840,12 @@ test("signed Slack follow-ups can revise open requests without approving them or
   assert.equal((await deliver("<@UBOT> Count them", true)).length, 1);
   assert.equal((await deliver("Other sender", false, colleague)).length, 1);
   for (const status of ["paused", "completed", "active"] as const) {
-    await db.update(tables.reminder).set({ status }).where(eq(tables.reminder.id, webGoal.id));
+    await db.update(tables.goal).set({ status, pausedFor: status === "paused" ? "owner" : null }).where(eq(tables.goal.id, webGoal.id));
     assert.equal((await deliver("More items")).length, status === "active" ? 0 : 1, status);
   }
   await db.update(tables.eventHandler).set({ status: "paused" }).where(eq(tables.eventHandler.id, handlerId));
   assert.equal((await deliver("Watch paused")).length, 1);
-  await db.delete(tables.reminder).where(eq(tables.reminder.id, webGoal.id));
+  await db.delete(tables.goal).where(eq(tables.goal.id, webGoal.id));
   const slackOwner = { app: "slack" as const, organizationId: orgId, userId: creator.principalId, memberId,
     teamId, threadId: channel + ":" + root };
   const goal = await startGoal(slackOwner, { title: "Weekly report", instruction: "Prepare a draft",

@@ -250,6 +250,7 @@ export {
   deleteObjectKeys,
   deleteOrganizationDatabaseRecords,
   deletePrefixObjects,
+  dropHeldGoalEvents,
   deleteUserDatabaseRecords,
   eveMemoryObjectKey,
   formerTeamIds,
@@ -279,7 +280,10 @@ export {
 
 export * from "./activity";
 export * from "./event-triggers";
+export * from "./goal-error";
+export * from "./goal-tasks";
 export * from "./goals";
+export * from "./legacy-goals";
 export * from "./google-comments";
 export * from "./service-tool-policy";
 export * from "./member-photo";

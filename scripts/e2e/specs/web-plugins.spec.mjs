@@ -1,4 +1,5 @@
 import { visitorPage } from "../analytics-page.mjs";
+import { insertGoal } from "../goals.mjs";
 import { test } from "../harness.mjs";
 import { zipFiles } from "../fake-github.mjs";
 
@@ -454,9 +455,7 @@ test("plugins: review uninstall, keep independent connections and open related w
     const [{ id: chat }] = await t.query(`INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId")
       SELECT gen_random_uuid()::text,$1,'web','web:' || id || ':goal-' || gen_random_uuid()::text,'p2p',id FROM member
       WHERE "organizationId"=$1 AND "userId"=$2 RETURNING id`, [team.id, admin.userId]);
-    await t.query(`INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,visibility,kind,"localStart","contextMode","timeZone","updatedAt")
-      VALUES (gen_random_uuid()::text,$1,$2,$3,'Reorder supplies','Use /stock to check supplies',1000000,'{"plan":[],"log":[]}','personal','once',now(),'conversation','UTC',now())`,
-    [team.id, admin.userId, chat]);
+    await insertGoal(t, { teamId: team.id, userId: admin.userId, chatId: chat, title: "Reorder supplies", instruction: "Use /stock to check supplies", capMicros: 1_000_000, board: {} });
     await page.goto(web.url + "/connector?plugin=" + plugin.id);
     const open = () => button(page, "Uninstall").click({ timeout: 60_000 });
     const confirm = button(dialog, "Uninstall");

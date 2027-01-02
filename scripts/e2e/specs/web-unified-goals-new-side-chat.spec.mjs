@@ -14,6 +14,7 @@ import { randomUUID } from "node:crypto";
 import { copyFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
+import { insertGoal } from "../goals.mjs";
 import { test } from "../harness.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -156,25 +157,8 @@ test("unified goals new-in-side-chat: zero-remount start, double-click guard, re
       'INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
       [chatId, team.id, "web", `web:${memberId}:${conversation}`, "p2p", memberId],
     );
-    await t.query(
-      `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-        kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'personal','once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-$11*interval '1 hour',now()-$12*interval '1 minute')`,
-      [
-        id,
-        team.id,
-        ada.userId,
-        chatId,
-        title,
-        board.doneWhen ?? title,
-        cap * CREDIT,
-        JSON.stringify({ log: [], ...board }),
-        status,
-        hoursFromNow(8),
-        createdHoursAgo,
-        ++seq,
-      ],
-    );
+    await insertGoal(t, { id, teamId: team.id, userId: ada.userId, chatId, title, instruction: board.doneWhen, capMicros: cap * CREDIT, board, status, next: hoursFromNow(8),
+      created: hoursFromNow(-createdHoursAgo), updated: hoursFromNow(-++seq / 60) });
     return { id, conv: conversation };
   }
 
@@ -322,7 +306,7 @@ test("unified goals new-in-side-chat: zero-remount start, double-click guard, re
         });
       }
       if (said.includes("明天下午 3 点提醒我")) {
-        // Seed a one-time reminder (kind='once', no capMicros -> NOT a goal)
+        // Seed a one-time reminder (kind='once', its own row, NOT a goal)
         const tomorrowAtThree = `${new Date(Date.now() + 32 * 3_600_000).toISOString().slice(0, 10)} 15:00`; // Shanghai is UTC+8.
         const rChat = randomUUID();
         const rId = randomUUID();
@@ -540,7 +524,7 @@ test("unified goals new-in-side-chat: zero-remount start, double-click guard, re
     await sideChat.locator("header").getByText("双击防重测试目标", { exact: true }).waitFor({ timeout: 15_000 });
     t.assert.equal(doubleClickApprovals, 1, "Item 3 / P11 / E12: double-clicking Start sends exactly 1 approval");
     const [{ count: dbDoubleCount }] = await t.query(
-      'SELECT count(*)::int AS count FROM reminder WHERE "organizationId" = $1 AND title = $2 AND "capMicros" IS NOT NULL',
+      'SELECT count(*)::int AS count FROM goal WHERE "organizationId" = $1 AND title = $2',
       [team.id, "双击防重测试目标"],
     );
     t.assert.equal(dbDoubleCount, 1, "Item 3 / E12: database contains exactly 1 goal after double-clicking Start");

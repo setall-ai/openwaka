@@ -13,12 +13,12 @@ export async function keepStoppedRun(segmentId: string, error: string | null): P
     const segment = await db.query.message.findFirst({
       where: { id: segmentId, role: "assistant" }, columns: { error: true },
       with: { turn: { columns: { parts: true }, with: { occurrence: { columns: { id: true }, with: {
-        reminder: { columns: { organizationId: true, createdByUserId: true, capMicros: true } },
+        reminder: { columns: { organizationId: true, createdByUserId: true, goalId: true } },
       } } } } },
     });
     const occurrence = segment?.turn.occurrence;
     const trigger = segment && scheduledTriggerOf(readParts(segment.turn.parts));
-    if (!occurrence || !trigger || trigger.executionMode === "memory" || occurrence.reminder.capMicros != null) return false;
+    if (!occurrence || !trigger || trigger.executionMode === "memory" || occurrence.reminder.goalId) return false;
     const unfinished = trigger.taskOutcome === "partial" || trigger.taskOutcome === "blocked" ? trigger.taskOutcome : null;
     const reason = error ? segment.error ?? error : unfinished && trigger.approvalRefused ? "approval_required" : unfinished;
     const { organizationId: orgId, createdByUserId: userId } = occurrence.reminder;

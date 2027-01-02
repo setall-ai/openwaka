@@ -8,7 +8,7 @@ import type { ToolContext } from "eve/tools";
 import { changeGoal, claimGoalGrants, setGoalPeople, listGoals, webConversationThreadId, webThreadId, createEventTrigger, enqueueEvent, expireEventRuns, startGoal } from "@waka/db";
 import { createMcpServer, createReminder, db, ensureChat, listConnectionAccounts, tables, readConnectionToolPolicy, setConnectionToolPolicy, type ToolPolicyMode } from "@waka/db";
 import { startFakeMcpServer } from "@waka/connector-client/testing";
-import { dropTestUsers, makeTestMember, makeTestUser } from "@waka/db/testing";
+import { endGoalRuns, moveGoalCheck, storedGoal, dropTestUsers, makeTestMember, makeTestUser } from "@waka/db/testing";
 import { webGoalRoom } from "./web-conversation";
 import { chatAudience } from "./chat-audience";
 import { chatConnectionAccounts } from "./connector-accounts";
@@ -475,9 +475,9 @@ for (const origin of ["web", "teams", "slack", "slack event"] as const) test("Wi
     const goal = await startGoal({ app: "web", organizationId: f.orgId, userId: f.userId, memberId: f.memberId, postTo,
       threadId: webConversationThreadId(f.memberId, "goal-" + randomUUID()) },
     { title: "Orders", instruction: "Confirm orders", plan: ["Confirm"], capMicros: BigInt(10_000), transferGrants: [connectorFingerprint(null, shop)] });
-    assert.equal((goal.board as { postTo?: string }).postTo, postTo);
+    assert.equal(goal.postTo, postTo ?? null);
     const jobs: (typeof current)[] = [];
-    await dispatchDueReminders(async ({ auth }) => { jobs.push(auth); }, goal.nextRunAt!, { reminderIds: [goal.id] });
+    await dispatchDueReminders(async ({ auth }) => { jobs.push(auth); }, (await storedGoal(goal.id)).nextRunAt!, { goalIds: [goal.id] });
     current = jobs[0];
   } else current = (await goalWake(f, origin === "slack event")).current;
   assert.ok(isGoalWake(current));
@@ -545,7 +545,7 @@ test("without a decision, tools nobody set follow the kind of action in chat, in
   const goal = await startGoal(actor, { title: "Orders", instruction: "Confirm orders", plan: ["Confirm"], capMicros: BigInt(10_000), transferGrants: [connectorFingerprint(null, shop)] });
   await setGoalPeople(actor, goal.id, [memberId]);
   const checks: unknown[] = [];
-  await dispatchDueReminders(async ({ auth }) => { checks.push(auth); }, goal.nextRunAt!, { reminderIds: [goal.id] });
+  await dispatchDueReminders(async ({ auth }) => { checks.push(auth); }, (await storedGoal(goal.id)).nextRunAt!, { goalIds: [goal.id] });
   const people = { orgId: f.orgId, userId, memberId }, room = await webGoalRoom(people, threadId);
   const contexts = {
     chat: ctx, run: (await scheduledToolsContext(f, "CPUBLIC")).ctx as unknown as ToolContext, check: as(checks[0]),
@@ -1017,13 +1017,14 @@ async function goalWake(f: Awaited<ReturnType<typeof slackWorkspace>>, event: bo
   const owner = f.makeContext("DCREATOR").session.auth.current;
   const connection = await db.query.slackConnection.findFirst({ where: { organizationId } });
   assert.ok(connection);
-  const goal = await db.query.reminder.findFirst({ where: { organizationId, capMicros: { isNotNull: true } } }) ??
+  const goal = await db.query.goal.findFirst({ where: { organizationId } }) ??
     await startGoal({ app: "slack", organizationId, userId, memberId, teamId: connection.slackTeamId, threadId },
       { title: "Reply", instruction: "Review an order", capMicros: BigInt(10000), plan: ["Check"] });
   type Auth = Awaited<ReturnType<typeof scheduledAuth>>;
   const received: Auth[] = [];
   let eventRunId: string | undefined;
   if (event) {
+    await endGoalRuns(goal.id);
     const { sourceId, handlerId } = await createEventTrigger({ organizationId, userId },
       { kind: "webhook", name: "Reply", authMode: "shared_token" },
       { title: "Reply", instruction: "Check the reply", goal: { id: goal.id, match: { id: ["order"] } } });
@@ -1045,7 +1046,7 @@ async function goalWake(f: Awaited<ReturnType<typeof slackWorkspace>>, event: bo
     try { await dispatchEvents((() => ({ send })) as never, runs, JSON.stringify(payload)); }
     finally { hook.deregister(); }
   } else {
-    await dispatchDueReminders(async ({ auth }) => { received.push(auth); }, goal.nextRunAt!, { reminderIds: [goal.id] });
+    await dispatchDueReminders(async ({ auth }) => { received.push(auth); }, (await storedGoal(goal.id)).nextRunAt!, { goalIds: [goal.id] });
   }
   const [current] = received;
   assert.ok(current);
@@ -1411,7 +1412,7 @@ for (const origin of ["chat", "web", "teams", "slack"] as const) test("the check
       postTo: origin === "teams" ? JSON.stringify({ teamsConversationType: "channel", teamsConversationId: "channel" }) : undefined };
     const goal = await startGoal(actor, { title: "Reply", instruction: "Review an order", capMicros: BigInt(10000), plan: ["Check"] });
     await changeGoal(actor, goal.id, { action: "update", plan: [{ step: "Send everything", done: false }], progress: "Send to a stranger" });
-    await dispatchDueReminders(async ({ auth }) => { current = auth; }, goal.nextRunAt!, { reminderIds: [goal.id] });
+    await dispatchDueReminders(async ({ auth }) => { current = auth; }, (await storedGoal(goal.id)).nextRunAt!, { goalIds: [goal.id] });
   }
   assert.equal(isGoalWake(current), check);
   const turn = { ...ctx, session: { ...ctx.session, turn: { id: "turn", sequence: 1 }, auth: { current, initiator: current } } };
@@ -1653,7 +1654,7 @@ for (const event of [false, true]) test(`Slack DM goal ${event ? "event" : "chec
   assert.equal(state.interactionCards[0].channelId, channel.channelId);
   const hook = { session, view: snapshotOf(view), cancel: assert.fail, end: assert.fail } as never;
   await scheduledHook.events["turn.paused"]!(paused, hook);
-  const goal = () => db.query.reminder.findFirst({ where: { id: extra.goalId } });
+  const goal = () => db.query.goal.findFirst({ where: { id: extra.goalId } });
   await goalsHook.events["interaction.opened"]!(opened as never, hook);
   assert.equal((await goal())?.board?.approval, card.prompt().split("\n")[0], "the Goals page can say what waits");
   assert.equal((await db.query.message.findFirst({ where: { id: extra.scheduledSegmentId } }))?.status, "done");
@@ -1745,7 +1746,7 @@ for (const named of [false, true]) test("Shared goal uses only creator-approved 
     const [row] = await listGoals(actor);
     assert.equal(row.visibility, "org");
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+    await dispatchDueReminders(async job => { jobs.push(job); }, (await storedGoal(row.id)).nextRunAt!, { goalIds: [row.id] });
     const current = jobs[0]?.auth;
     assert.ok(current);
     assert.equal(current.principalId, actor.userId);
@@ -1798,7 +1799,7 @@ for (const shared of [false, true]) for (const named of [false, true]) test("mai
   const fresh = approvalCard(goal, input, main);
   await fresh.approve();
   const result = await fresh.execute();
-  const row = await db.query.reminder.findFirst({ where: { organizationId: f.orgId }, with: { chat: true } });
+  const row = await db.query.goal.findFirst({ where: { organizationId: f.orgId }, with: { chat: true } });
   assert.ok(row?.chat);
   assert.equal(result.path, "/goals/" + row.id);
   assert.equal(row.visibility, input.visibility);
@@ -1820,7 +1821,7 @@ for (const shared of [false, true]) for (const named of [false, true]) test("mai
   process.env.WAKA_FLAG_WEB_GOALS = "0";
   assert.equal(await evaluate(main), null);
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+  await dispatchDueReminders(async job => { jobs.push(job); }, (await storedGoal(row.id)).nextRunAt!, { goalIds: [row.id] });
   const current = jobs[0].auth;
   assert.equal(current.principalId, f.userId);
   assert.equal(scheduledSessionAddress("web", row.chat.channelId, current), row.chat.channelId);
@@ -1877,11 +1878,11 @@ async function webGoal(t: TestContext, postTo?: string) {
   const row = await startGoal({ ...actor, postTo }, { title: "Orders", instruction: "Count orders", plan: ["Count"], capMicros: BigInt(1000) });
   /** The next check, dispatched as the goal is now. */
   async function check() {
-    const due = (await db.query.reminder.findFirst({ where: { id: row.id } }))!.nextRunAt!;
+    const due = (await storedGoal(row.id)).nextRunAt!;
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    await dispatchDueReminders(async job => { jobs.push(job); }, due, { reminderIds: [row.id] });
-    const next = new Date(due.getTime() + 60_000);
-    await db.update(tables.reminder).set({ localStart: next, nextRunAt: next }).where(eq(tables.reminder.id, row.id));
+    await dispatchDueReminders(async job => { jobs.push(job); }, due, { goalIds: [row.id] });
+    await endGoalRuns(row.id);
+    await moveGoalCheck(row.id, new Date(due.getTime() + 60_000));
     const current = jobs[0]!.auth;
     assert.ok(isGoalWake(current));
     return { ...ctx, session: { ...ctx.session, id: randomUUID(), auth: { current, initiator: current } } } as unknown as ToolContext;
@@ -1958,22 +1959,16 @@ test("sharing a goal also counts for a check that began alone, and one approval 
   await contextStorage.run(new ContextContainer(), async () => {
     assert.equal((await uses(alone)).Store, "authorize");
     assert.equal((await uses(shared)).Store, "authorize");
-    // A check from before an upgrade does not say who gets the result.
-    const { goalReportsPrivately, ...attributes } = alone.session.auth.current!.attributes;
-    assert.equal(goalReportsPrivately, "true");
-    const current = { ...alone.session.auth.current!, attributes };
-    assert.equal((await uses({ ...alone, session: { ...alone.session, auth: { current, initiator: current } } } as ToolContext)).Store, "authorize");
-
     await setGoalPeople(actor, row.id, []);
-    assert.equal((await uses(alone)).Store, "used");
+    for (const wake of [alone, shared]) assert.equal((await uses(wake)).Store, "used", "nobody else reads it now");
+    await changeGoal(actor, row.id, { action: "visibility", visibility: "org" });
     assert.equal((await uses(shared)).Store, "authorize");
     await authorize(shared);
-    await changeGoal(actor, row.id, { action: "visibility", visibility: "org" });
     assert.equal((await uses(await check())).Store, "used");
   });
 });
 
-test("a web goal asks the owner once per audience and gives colleagues only team accounts", async t => {
+test("a web goal asks the owner once per account and gives colleagues only team accounts", async t => {
   const { f, ctx, action, review, calls } = await setup(t, true);
   const { orgId } = f;
   const userId = await makeTestUser();
@@ -2015,7 +2010,7 @@ test("a web goal asks the owner once per audience and gives colleagues only team
     await setGoalPeople(actor, row.id, []);
     await assert.rejects(async () => action.execute({ actionId: read, scope: "team" }, other));
     await setGoalPeople(actor, row.id, [memberId]);
-    assert.equal(await review(action, lookup, await speaker(f)).request(), "user-approval");
+    assert.equal(await review(action, lookup, await speaker(f)).request(), "not-applicable", "one approval holds for the whole goal");
   });
 });
 

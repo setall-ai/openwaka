@@ -26,15 +26,15 @@ async function affectedWork(actor: OrgActor, commands: Set<string>) {
       if (mentionsSkill(row.instruction)) found.push(reference(row, "task"));
     }
   }
-  if (goals.status === "fulfilled") {
-    for (const { row, platform, memberId } of goals.value) {
-      if (row.status !== "active" && row.status !== "paused") continue;
-      // A title alone does not grant access to the instruction. Skip other members' private work,
-      // even when invited, and don't ask Slack to look up any additional channels.
-      const own = row.createdByUserId === actor.userId && memberId === actor.memberId;
-      if (!own && !(platform === "web" && row.visibility === "org")) continue;
-      if (mentionsSkill(row.instruction)) found.push(reference(row, "goal"));
-    }
+  // A title alone does not grant access to the instruction. Skip other members' private work,
+  // even when invited, and don't ask Slack to look up any additional channels.
+  const readable = goals.status === "fulfilled" ? goals.value.filter(({ row, platform, memberId }) => (row.status === "active" || row.status === "paused") &&
+    ((row.ownerUserId === actor.userId && memberId === actor.memberId) || (platform === "web" && row.visibility === "org"))) : [];
+  const goalTasks = await db.query.reminder.findMany({
+    where: { goalId: { in: readable.map(({ row }) => row.id) }, status: { in: ["active", "paused"] } }, columns: { goalId: true, instruction: true },
+  });
+  for (const { row } of readable) {
+    if ([row, ...goalTasks.filter(task => task.goalId === row.id)].some(({ instruction }) => mentionsSkill(instruction))) found.push(reference(row, "goal"));
   }
   return { tasks: found, incomplete: tasks.status === "rejected" || goals.status === "rejected" };
 }

@@ -369,6 +369,8 @@ export const TASK_SUMMARY_LEFT_NOTICE_PREFIX = "openwaka:task-summary-left-notic
 export const GOAL_PLAN_PREFIX = "openwaka:approved-goal-plan";
 /** The charges of the work that began when a goal was approved, by goal ID. It stays after the goal ends. See goals.ts. */
 export const GOAL_START_PREFIX = "openwaka:goal-start";
+/** Events that came while their goal was busy, by the occurrence that will get them. See goal-tasks.ts. */
+export const GOAL_EVENTS_PREFIX = "goal-events";
 /** Which causes a task's creator was told about in Slack, as `<reminder>:<cause>` with the run the notice was about. */
 export const RUN_NOTICE_PREFIX = "openwaka:run-notice";
 /** `chat_state_cache` prefix of when a Doc was last opened, keyed by Doc ID. It never says by whom. */
@@ -486,6 +488,8 @@ export async function loadOrgDeletionSnapshot(
 
 /** Cancel active and paused scheduled tasks immediately so no new occurrences fire while deletion runs. */
 export async function cancelOrgReminders(orgId: string, db: Database = database): Promise<void> {
+  await db.update(tables.goal).set({ status: "stopped", pausedFor: null })
+    .where(and(eq(tables.goal.organizationId, orgId), inArray(tables.goal.status, ["active", "paused"])));
   await db
     .update(tables.reminder)
     .set({ status: "cancelled", nextRunAt: null })
@@ -493,7 +497,7 @@ export async function cancelOrgReminders(orgId: string, db: Database = database)
 }
 
 /** Where the web channel (apps/web/agent/channels/web.ts) keeps its threads outside `chat`, and the column that names one. */
-export const WEB_STATE: { table: SQL; key: SQL; session?: SQL }[] = [
+const WEB_STATE: { table: SQL; key: SQL; session?: SQL }[] = [
   { table: sql`chat_state_cache`, key: sql`cache_key`,
     session: sql`CASE WHEN cache_key ~ '^receipt:web:[^:]+:discuss-[^:]+:' THEN split_part(trim(both '"' from value), ':', 1)
       WHEN cache_key LIKE 'settled:%:web:%:discuss-%' THEN split_part(cache_key, ':', 2)
@@ -510,10 +514,31 @@ export const WEB_STATE: { table: SQL; key: SQL; session?: SQL }[] = [
  * Which of a member's web conversations a key belongs to: `chat`, a goal's or a job's ID, or null for none of theirs. A key ends
  * with its thread, except `receipt:<thread>:<message>`. The client chooses message IDs, so match no thread anywhere else.
  */
-export function webConversationOf(key: SQL, memberId: string) {
+function webConversationOf(key: SQL, memberId: string) {
   const threads = webThreadId(memberId, ""), receipts = "receipt:" + threads;
   return sql`CASE WHEN starts_with(${key}, ${receipts}) THEN split_part(substr(${key}, ${receipts.length + 1}), ':', 1)
     WHEN right(':' || regexp_replace(${key}, '[^:]*$', ''), ${threads.length + 1}) = ${":" + threads} THEN substring(${key} from '[^:]*$') END`;
+}
+
+/** Give what `chat_state_*` holds of a member's web conversations, or of one of them, to another member. What that one already has stays. */
+export async function moveWebState(tx: Database, from: string, to: string, conversation?: string) {
+  for (const { table, key } of WEB_STATE) {
+    const moved = sql`replace(${key}, ${webThreadId(from, "")}, ${webThreadId(to, "")})`, of = webConversationOf(key, from);
+    const chosen = sql`key_prefix = 'web' AND ${conversation ? sql`${of} = ${conversation}` : sql`${of} IS NOT NULL`}`;
+    await tx.execute(sql`UPDATE ${table} SET ${key} = ${moved} WHERE ${chosen} AND ${moved} NOT IN (SELECT ${key} FROM ${table} WHERE key_prefix = 'web')`);
+    await tx.execute(sql`DELETE FROM ${table} WHERE ${chosen}`);
+  }
+}
+
+/**
+ * Give a goal's conversation to its new owner: the messages, their files and answered cards. The address is a new one for the AI,
+ * so what belongs to the old session goes: the open request, the running reply and the accounts the old owner allowed.
+ */
+export async function moveConversation(tx: Database, from: string, to: string, conversation: string) {
+  const key = sql`cache_key`;
+  await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix = 'web' AND ${webConversationOf(key, from)} = ${conversation}
+    AND cache_key ~ '^(prompt|active|present|held|receipt|settled|goal-grants):'`);
+  await moveWebState(tx, from, to, conversation);
 }
 
 /** Clear a departing member's approvals and their preference only if it points to this team. */
@@ -631,6 +656,7 @@ export async function deleteOrganizationDatabaseRecords(
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix = ${SLACK_PURGE_PREFIX} AND starts_with(cache_key, ${orgId + ":"})`);
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (${USAGE_ALERT_PREFIX}, ${SLACK_INVITATION_PREFIX}, ${TASK_SUMMARY_STATE_PREFIX}) AND starts_with(cache_key, ${orgId + ":"})`);
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (${QUIET_TASK_PREFIX}, ${GOAL_PLAN_PREFIX}, ${GOAL_START_PREFIX}, ${TASK_SUMMARY_FAIL_PREFIX}, ${TASK_SUMMARY_KEEP_PREFIX}) AND cache_key IN (SELECT id FROM reminder WHERE "organizationId" = ${orgId})`);
+    await dropHeldGoalEvents(tx, eq(tables.goal.organizationId, orgId));
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (${RUN_NOTICE_PREFIX}, ${TASK_SUMMARY_LEFT_NOTICE_PREFIX}) AND split_part(cache_key, ':', 1) IN (SELECT id FROM reminder WHERE "organizationId" = ${orgId})`);
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix = ${DOC_OPENED_PREFIX} AND cache_key IN (SELECT id FROM doc WHERE "organizationId" = ${orgId})`);
     await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (SELECT 'openwaka:skill-card:' || id FROM skill_submission WHERE "organizationId" = ${orgId})`);
@@ -837,6 +863,11 @@ async function clearDiscussionSessionState(tx: Database, sessions: string[]) {
   }
 }
 
+/** The events that wait for a run of these goals. Call it before the goals go. */
+export const dropHeldGoalEvents = (tx: Database, goals: SQL | undefined) => tx.delete(tables.chatStateCache).where(and(
+  eq(tables.chatStateCache.keyPrefix, GOAL_EVENTS_PREFIX), inArray(tables.chatStateCache.cacheKey, tx.select({ id: tables.reminderOccurrence.id }).from(tables.reminderOccurrence)
+    .innerJoin(tables.reminder, eq(tables.reminder.id, tables.reminderOccurrence.reminderId)).innerJoin(tables.goal, eq(tables.goal.id, tables.reminder.goalId)).where(goals))));
+
 /** A team that stays, with every membership one person has or had there. `left`: they are no longer in the team. */
 type KeptTeam = { organizationId: string; memberIds: readonly string[]; waUserId: string | null; left?: boolean };
 
@@ -850,6 +881,7 @@ type KeptTeam = { organizationId: string; memberIds: readonly string[]; waUserId
 async function deleteMemberOrgDatabaseRecords(tx: Database, input: KeptTeam & { userId: string }): Promise<string[]> {
   const memberIds = [...input.memberIds];
   // Before the goals go, by themselves or with their chat.
+  await dropHeldGoalEvents(tx, and(eq(tables.goal.organizationId, input.organizationId), eq(tables.goal.ownerUserId, input.userId)));
   await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (${GOAL_PLAN_PREFIX}, ${GOAL_START_PREFIX})
     AND cache_key IN (SELECT id FROM reminder WHERE "organizationId" = ${input.organizationId} AND "createdByUserId" = ${input.userId})`);
   await tx.execute(sql`DELETE FROM chat_state_cache WHERE key_prefix IN (${TASK_SUMMARY_FAIL_PREFIX}, ${TASK_SUMMARY_KEEP_PREFIX})
@@ -942,7 +974,8 @@ export async function formerTeamIds(userId: string, email: string, db: Database 
       UNION SELECT "organizationId" FROM invitation WHERE email = ${address}
       UNION SELECT "organizationId" FROM doc WHERE "createdByUserId" = ${userId}
       UNION SELECT d."organizationId" FROM doc_version v JOIN doc d ON d.id = v."docId" WHERE v."createdByUserId" = ${userId}
-      UNION SELECT "organizationId" FROM reminder WHERE "createdByUserId" = ${userId})
+      UNION SELECT "organizationId" FROM reminder WHERE "createdByUserId" = ${userId}
+      UNION SELECT "organizationId" FROM goal WHERE "ownerUserId" = ${userId})
     EXCEPT SELECT "organizationId" FROM member WHERE "userId" = ${userId}
   `, "objects");
   return rows.map(({ id }) => id);
@@ -951,7 +984,7 @@ export async function formerTeamIds(userId: string, email: string, db: Database 
 /**
  * The memberships this person had in a team before. Leaving deletes the membership, but its private chats stay and name it.
  * Only the member of a private chat writes in it or has tasks report to it, so those authors say whose membership it was.
- * One with any other author, or with none left, is not returned.
+ * The conversation of a goal can come from an earlier owner, so there only the goal's owner says it. One with any other author, or with none left, is not returned.
  */
 async function pastMemberIds(organizationId: string, userId: string, db: Database): Promise<string[]> {
   // With LIMIT, PostgreSQL looks into one chat at a time by index. It would hash the whole table for EXISTS.
@@ -959,7 +992,9 @@ async function pastMemberIds(organizationId: string, userId: string, db: Databas
     OR (SELECT true FROM reminder a WHERE a."chatId" = c.id AND a."createdByUserId" ${test} LIMIT 1))`;
   const rows = await db.execute<{ id: string }>(sql`
     SELECT id FROM (
-      SELECT c."threadRootId" AS id, CASE WHEN ${by(sql`<> ${userId}`)} THEN 'other' WHEN ${by(sql`= ${userId}`)} THEN 'own' END AS author
+      SELECT c."threadRootId" AS id, CASE WHEN EXISTS (SELECT 1 FROM goal g WHERE g."chatId" = c.id)
+          THEN (SELECT CASE WHEN g."ownerUserId" = ${userId} THEN 'own' WHEN g."ownerUserId" IS NOT NULL THEN 'other' END FROM goal g WHERE g."chatId" = c.id ORDER BY g."createdAt" DESC LIMIT 1)
+        WHEN ${by(sql`<> ${userId}`)} THEN 'other' WHEN ${by(sql`= ${userId}`)} THEN 'own' END AS author
       FROM chat c WHERE c."organizationId" = ${organizationId} AND c."chatType" = 'p2p' AND c."threadRootId" <> ''
         AND (SELECT true FROM member m WHERE m.id = c."threadRootId" LIMIT 1) IS NULL
     ) past GROUP BY id HAVING bool_or(author = 'own') AND NOT bool_or(author = 'other')

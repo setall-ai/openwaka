@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { createRequire, registerHooks, stripTypeScriptTypes } from "node:module";
 import { after, test, type TestContext } from "node:test";
 import { enqueueEvent, siteDatabase, openChannelSecret, changeGoal, claimGoalGrants, db, grantManualCredits, parseWebThreadId, readDocHtml, setGoalApproval, startGoal, tables, updateDoc, webConversationThreadId, webThreadId } from "@waka/db";
-import { TestClient, dropTestOrgs, dropTestUsers, makeTestMember, makeTestOrg, makeTestUser, MemoryBlobStore } from "@waka/db/testing";
+import { TestClient, endGoalRuns, moveGoalCheck, storedGoal, dropTestOrgs, dropTestUsers, makeTestMember, makeTestOrg, makeTestUser, MemoryBlobStore } from "@waka/db/testing";
 import { and, eq, isNotNull, sql } from "drizzle-orm";
 import { sessions } from "eve/server";
 import type { ToolContext } from "eve/tools";
@@ -208,7 +208,7 @@ test("reopening a goal keeps what is left of its conversation and brings nothing
   for (const [days, kept] of [[89, 1], [91, 0]] as const) {
     await changeGoal(actor, row.id, { action: "finish", result: "Done" });
     await later(days);
-    await changeGoal(actor, row.id, { action: "reopen" });
+    await changeGoal(actor, row.id, { action: "resume" });
     assert.equal((await history()).length, kept);
     assert.equal(await db.$count(tables.chatStateCache, and(eq(tables.chatStateCache.cacheKey, cacheKey), sql`${tables.chatStateCache.expiresAt} IS NULL`)), kept);
   }
@@ -278,7 +278,7 @@ test("the page reads the plan card of the main chat in every language, and the g
     assert.deepEqual(goalPlan(card.prompt()), { ...plan, locale, shared: true, notice: goalAccountsNotice[locale][1], accounts: [{ provider: "gmail", label: shown!.accountLabel }] });
     assert.equal((await card.answer("approve", chosen("2500"))).status, "allowed");
     const { path } = await card.execute();
-    const row = await db.query.reminder.findFirst({ where: { id: String(path).replace("/goals/", "") }, with: { chat: true } });
+    const row = await storedGoal(String(path).replace("/goals/", ""));
     assert.equal(row?.capMicros, BigInt(creditsToMicros(2500, "0.0025")));
     assert.match(parseWebThreadId(row!.chat!.channelId)?.conversation ?? "", /^goal-/);
     const { goals } = await approvalCard(goal, { action: "read" }, context(main)).execute() as { goals: { path: string }[] };
@@ -297,8 +297,8 @@ type ChatFile = { filename: string; url: string };
 function checks({ web, history }: Awaited<ReturnType<typeof fixture>>, goalId: string) {
   const adapter = Reflect.get(web.channel, "adapter"), jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
   return async (file: ChatFile, end: (ctx: ToolContext) => unknown, last: object) => {
-    const seen = (await history()).length, row = await db.query.reminder.findFirst({ where: { id: goalId } });
-    await dispatchDueReminders(async job => { jobs.push(job); }, row!.nextRunAt!, { reminderIds: [goalId] });
+    const seen = (await history()).length, row = await storedGoal(goalId);
+    await dispatchDueReminders(async job => { jobs.push(job); }, row!.nextRunAt!, { goalIds: [goalId] });
     const current = jobs.at(-1)!.auth, turnId = randomUUID(), callId = randomUUID(), view = emptySessionView();
     const segment = (current.attributes as Record<string, string>).scheduledSegmentId;
     const session = { id: "wake", sessionId: "wake", auth: { current }, turn: { id: turnId } };
@@ -339,20 +339,21 @@ test("goal results, skill names and setup labels keep literal comments in histor
 });
 
 test("a file from the check that finishes its goal still reaches the conversation, once", async t => {
-  const f = await fixture(t), row = await f.start(), saved = () => db.query.reminder.findFirst({ where: { id: row.id } });
+  const f = await fixture(t), row = await f.start(), saved = () => storedGoal(row.id);
   const file = (name: string) => ({ url: `https://waka.example.test/api/orgs/${f.orgId}/files/${"a".repeat(64)}/${name}`, filename: name });
   const run = checks(f, row.id), check = (name: string, ...rest: [(ctx: ToolContext) => unknown, object]) => run(file(name), ...rest);
-  const link = (name: string) => `[${name}](${file(name).url})`;
+  const here = "?chat=" + row.chatId, link = (name: string) => `[${name}](${file(name).url + here})`;
   assert.deepEqual(await check("draft.csv", again(1), { outcome: "completed" }), [["check", link("draft.csv")]]);
   const failed = await run({ ...file("half.csv"), filename: "half<!-- draft -->.csv" }, again(2), { outcome: "failed", error: { code: "server_error" } });
   assert.match(failed[0][1], /hit an error/);
-  assert.deepEqual([failed.length, failed[1]], [2, ["check:files", `[half\\<!- - draft -->.csv](${file("half.csv").url})`]]);
+  assert.deepEqual([failed.length, failed[1]], [2, ["check:files", `[half\\<!- - draft -->.csv](${file("half.csv").url + here})`]]);
   // Waka cancels the turn after the goal ends, unless its last step also ended the turn.
   for (const [outcome, id] of [["cancelled", "check:files"], ["completed", "check"]]) {
     assert.deepEqual(await check("final.csv", finish, { outcome }), [["check:result", "Ten orders"], [id, link("final.csv")]]);
-    assert.equal((await saved())?.board?.result, "Ten orders");
+    assert.equal((await saved()).board.result, "Ten orders");
     const next = new Date(Math.ceil(Date.now() / 60_000) * 60_000 + 4 * 3600_000);
-    await db.update(tables.reminder).set({ status: "active", localStart: next, nextRunAt: next }).where(eq(tables.reminder.id, row.id));
+    await db.update(tables.goal).set({ status: "active" }).where(eq(tables.goal.id, row.id));
+    await moveGoalCheck(row.id, next);
   }
 });
 
@@ -361,25 +362,24 @@ for (const reason of ["cap", "credits", "question"] as const) {
     const { actor, start, orgId, threadId, emails } = await fixture(t);
     const row = await start();
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+    await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { goalIds: [row.id] });
     const auth = { current: jobs[0].auth };
     assert.equal(await goalMayRun(auth), true);
     await changeGoal(actor, row.id, { action: "complete" });
     if (reason === "question") {
       await goal.execute({ action: "update", progress: "Counting", plan: [{ step: "Count", done: false }], waitingFor: "Which store?" },
         { session: { auth } } as unknown as ToolContext);
-      assert.equal((await db.query.reminder.findFirst({ where: { id: row.id } }))?.board?.waitingFor, "Which store?");
+      assert.equal((await storedGoal(row.id)).board.waitingFor, "Which store?");
     } else {
       if (reason === "cap") {
         await grantManualCredits(orgId, BigInt(100000));
         await recordTurnCharge({ auth, sessionId: "session", turnId: "wake", chargeId: "check", costMicrosUsd: 800 });
+        assert.equal(await goalMayRun(auth, true), false);
       } else await pauseGoalWithNotice(orgId, row.id, "credits");
-      assert.equal(await goalMayRun(auth, true), false);
-      await assert.rejects(changeGoal({ ...actor, wakeId: row.id }, row.id, { action: "update", progress: "Late", plan: [] }));
     }
     const page = await getGoalForMember({ ...actor, role: "member" }, row.id);
     const replies = await db.query.chatStateLists.findMany({ where: { keyPrefix: "web", listKey: "msg-history:" + threadId } });
-    assert.deepEqual([page?.state, page?.pausedFor, replies.length, emails.length], ["paused", "owner", 0, 0]);
+    assert.deepEqual([page?.state, page?.pausedFor, replies.length, emails.length], ["done", null, 0, 0]);
   });
 }
 
@@ -389,7 +389,7 @@ for (const [reason, text] of [["access", /no longer use/], ["credits", /out of c
     const row = await start();
     if (reason === "access") await db.delete(tables.member).where(eq(tables.member.id, memberId));
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    const tick = () => dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+    const tick = () => dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { goalIds: [row.id] });
     await tick();
     if (reason !== "access") {
       const auth = { current: jobs[0].auth };
@@ -404,7 +404,7 @@ for (const [reason, text] of [["access", /no longer use/], ["credits", /out of c
       }
     }
     await tick();
-    assert.equal((await db.query.reminder.findFirst({ where: { id: row.id } }))?.status, "paused");
+    assert.equal((await storedGoal(row.id))?.status, "paused");
     const replies = await db.query.chatStateLists.findMany({ where: { keyPrefix: "web", listKey: "msg-history:" + threadId } });
     assert.equal(replies.length, 1);
     assert.match(replies[0].value, text);
@@ -444,9 +444,10 @@ async function sharing(t: TestContext) {
   const row = await f.start();
   const people = (...memberIds: string[]) => changeGoalForMember(actor, row.id, { action: "people", memberIds });
   // The owner's browser has a short ID. Everyone else asks for the full address.
-  let place = conversation;
+  let place = conversation, owner = userId, address = threadId;
+  const handedTo = (id: string) => { owner = id; address = webConversationThreadId(`m-${orgId}-${id}`, conversation); return address; };
   const as = (id: string) => {
-    place = id === userId ? conversation : threadId;
+    place = id === owner ? conversation : address;
     setSessionResolverForTests(async () => id);
     setActiveOrgResolverForTests(async () => id === outside ? other : orgId);
   };
@@ -486,7 +487,7 @@ async function sharing(t: TestContext) {
     await save("prompt:", { id: interactionId, check: { sessionId, turnId: "ask", question, ...(shared && { shared }), request: { interactionId } } });
     return { interactionId };
   };
-  return { ...f, asks, row, people, joined, guest, third, thirdId: `m-${orgId}-${third}`, outside, as, inbox, post, call, get, sessionId, save, cancelled, lost };
+  return { ...f, asks, row, people, handedTo, joined, guest, third, thirdId: `m-${orgId}-${third}`, outside, as, inbox, post, call, get, sessionId, save, cancelled, lost };
 }
 
 test("a main chat with only answered cards skips the session lookup after later updates", async t => {
@@ -578,7 +579,7 @@ test("web goal approval stays with the owner while a colleague writes, then remo
   await emit(opened);
   await goalsHook.events["interaction.opened"]!(opened as never, { session, view: snapshotOf(view) } as never);
   await emit(fold("turn.paused", { turnId, awaiting: [{ interactionId }] }));
-  const waiting = async () => (await db.query.reminder.findFirst({ where: { id: row.id } }))?.board?.approval;
+  const waiting = async () => (await storedGoal(row.id)).board.approval;
   assert.equal(await waiting(), request.prompt);
   as(guest);
   const msg = randomUUID();
@@ -730,8 +731,8 @@ test("only owner presence silences notices, a colleague can answer a check's que
 
 test("a question from before anyone was added takes the owner's answer, while a colleague's words end its check", async t => {
   const f = await sharing(t), yields = t.mock.method(sessions, "respond", async () => {});
-  const days = 24 * 3600_000, next = async () => (await db.query.reminder.findFirst({ where: { id: f.row.id } }))!.nextRunAt!.getTime() - Date.now();
-  await db.update(tables.reminder).set({ nextRunAt: new Date(Date.now() + 5 * days) }).where(eq(tables.reminder.id, f.row.id));
+  const days = 24 * 3600_000, next = async () => (await storedGoal(f.row.id))!.nextRunAt!.getTime() - Date.now();
+  await moveGoalCheck(f.row.id, new Date(Date.now() + 5 * days));
   await f.people(f.joined);
   const last = () => { const { message, answers } = f.inbox.at(-1)!; return [message, answers, yields.mock.callCount()]; };
   await f.asks("mine", true, false);
@@ -870,8 +871,8 @@ async function formGoal(t: TestContext, otherOwner = false) {
     await card.execute();
   };
   const due = async (id = f.row.id) => {
-    const row = await db.query.reminder.findFirst({ where: { id } });
-    await dispatchDueReminders(async job => { jobs.push(job); }, row!.nextRunAt!, { reminderIds: [id] });
+    const row = await storedGoal(id);
+    await dispatchDueReminders(async job => { jobs.push(job); }, row!.nextRunAt!, { goalIds: [id] });
     return jobs.at(-1)!;
   };
   const tools = eve("#dynamic/definition.js").dynamicEvaluate(sites);
@@ -912,6 +913,7 @@ test("Site notifications distinguish one-time events on one record and preserve 
   await f.insert(2);
   for (const type of ["submitted", "submitted", "paid", "paid"]) {
     await notifyWaka({ ...ids, type, summary: "Order " + type });
+    await endGoalRuns(f.row.id);
   }
   for (const type of ["approved", "returned", "approved"]) {
     await notifyWaka({ type, summary: "Order " + type });
@@ -925,7 +927,7 @@ test("Site notifications distinguish one-time events on one record and preserve 
   assert.match(f.jobs[1].text, /"type":"paid"/);
   assert.match(f.jobs[1].text, /If this meets the goal, finish now/);
   const ctx = f.context(f.jobs[1]);
-  assert.equal(await f.tools(ctx), null);
+  assert.deepEqual(Object.keys(await f.tools(ctx) ?? {}), ["site_data"]);
   const finished = await goal.execute({ action: "finish", result: "Payment confirmed." }, ctx);
   assert.ok("status" in finished && finished.status === "completed");
 });
@@ -963,7 +965,7 @@ test("a Site form writes first, keeps one chat notice and wakes only the matchin
   assert.doesNotMatch(text, /attacker|Order received|Other customer/);
   assert.match(text, /site_data/);
   assert.match(text, /If this meets the goal, finish now/);
-  assert.match(text, /If .*need.*record.*unavailable.*private goal/i);
+  assert.match(text, /If .*need.*record.*unavailable.*goal of the Site creator/i);
   const ctx = context(jobs[0]);
   const { site_data } = await tools(ctx);
   const ids = JSON.parse(text.split("Untrusted event identifiers: ")[1]);
@@ -978,7 +980,7 @@ test("a Site form writes first, keeps one chat notice and wakes only the matchin
   assert.doesNotMatch(history, /attacker|Other customer|Order received/);
 });
 
-test("a due goal check finds a saved Site submission without a notification and rechecks privacy on every query", async t => {
+test("a due goal check finds a saved Site submission without a notification and keeps reading it once shared, but not once handed over", async t => {
   const f = await formGoal(t);
   await f.watch({ type: ["submitted"] });
   await changeGoal(f.actor, f.row.id, { action: "update", progress: "Last seen order 1", at: new Date(Date.now() + 3600_000) });
@@ -991,7 +993,7 @@ test("a due goal check finds a saved Site submission without a notification and 
   const tool = tools.site_data;
   assert.equal(tool.availableInSubagents, false);
   const current = ctx.session.auth.current!;
-  for (const changes of [{ eventRunId: "script" }, { goalId: "" }, { goalReportsPrivately: "" }, { webAudience: "team" }]) {
+  for (const changes of [{ eventRunId: "script" }, { goalId: "" }]) {
     const changed = { ...current, attributes: { ...current.attributes, ...changes } };
     assert.equal(await f.tools({ session: { auth: { current: changed } } }), null);
   }
@@ -1005,21 +1007,19 @@ test("a due goal check finds a saved Site submission without a notification and 
   await assert.rejects(async () => tool.execute({ ...input, statement: "DELETE FROM orders" }, ctx));
   await assert.rejects(async () => siteDataTool.execute(input, ctx));
   await goal.execute({ action: "update", progress: "Last seen order 2" }, ctx);
-  assert.equal((await db.query.reminder.findFirst({ where: { id: f.row.id } }))!.board?.progress, "Last seen order 2");
+  assert.equal((await storedGoal(f.row.id)).board.progress, "Last seen order 2");
+  // Whom the goal is shared with sees what it reads, so it goes on reading.
   await f.people(f.joined);
-  assert.equal(await f.tools(ctx), null);
-  await assert.rejects(read, /private|shared/i);
-  await f.people();
   assert.equal((await read()).count, 1);
   await changeGoal(f.actor, f.row.id, { action: "visibility", visibility: "org" });
-  await assert.rejects(read, /private|shared/i);
+  assert.equal((await read()).count, 1);
   await changeGoal(f.actor, f.row.id, { action: "visibility", visibility: "personal" });
-  await f.people(f.joined);
   await changeGoalForMember(f.actor, f.row.id, { action: "offer", memberId: f.joined });
-  const accepted = await changeGoalForMember({ ...f.actor, userId: f.guest }, f.row.id, { action: "accept" });
-  assert.ok(accepted.ok && accepted.goalId);
+  assert.deepEqual(await changeGoalForMember({ ...f.actor, userId: f.guest }, f.row.id, { action: "accept" }), { ok: true });
   await assert.rejects(read);
-  const next = f.context(await f.due(accepted.goalId));
+  await endGoalRuns(f.row.id);
+  await moveGoalCheck(f.row.id, new Date());
+  const next = f.context(await f.due());
   assert.equal(next.session.auth.current!.principalId, f.guest);
   await assert.rejects(async () => (await f.tools(next)).site_data.execute(input, next), /forbidden|not_found/);
 });
@@ -1070,7 +1070,7 @@ test("the same goal session loses private memory and mounts for every speaker an
   await assert.rejects(async () => goal.execute({ action: "watch", webhook: "Orders", match: { id: ["1"] } }, ctx(inbox[1].auth)), /shared goal.*private chat.*sourceId/);
   await assert.rejects(async () => userSettings.execute({ action: "remember_context", preference: "Only charts" }, ctx(inbox[1].auth)), /one-to-one/);
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  await dispatchDueReminders(async job => { jobs.push(job); }, f.row.nextRunAt!, { reminderIds: [f.row.id] });
+  await dispatchDueReminders(async job => { jobs.push(job); }, f.row.nextRunAt!, { goalIds: [f.row.id] });
   const wake = jobs[0].auth;
   assert.ok(await goalMayRun({ current: wake }));
   const { dynamicEvaluate } = eve("#dynamic/definition.js");
@@ -1162,9 +1162,10 @@ test("the whole team reads an open goal and its files, and writes, answers and s
   f.as(userId);
   await f.post("Saturday works");
   assert.partialDeepStrictEqual(inbox.at(-1)!.answers, [{ interactionId }]);
+  await f.save("prompt:", null);
   await f.post("And book a room");
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { reminderIds: [row.id] });
+  await dispatchDueReminders(async job => { jobs.push(job); }, row.nextRunAt!, { goalIds: [row.id] });
   assert.match(String(inbox.at(-1)!.context), /whole team can read this conversation/);
   assert.match(jobs[0].text, /whole team can read this conversation/);
   for (const current of [inbox.at(-1)!.auth, jobs[0].auth]) {
@@ -1188,8 +1189,7 @@ test("the whole team reads an open goal and its files, and writes, answers and s
   assert.equal((await f.get()).messages.length, seen.messages.length + 5);
   for (const reader of [guest, third]) {
     f.as(reader);
-    assert.equal((await get(hidden.url + here)).status, 404, "a link that Setall repeated for a colleague, or in a check after they wrote, opens nothing");
-    assert.equal((await get(list.url + here)).status, 200, "what the conversation showed before they wrote stays open");
+    for (const { url } of [hidden, list]) assert.equal((await get(url + here)).status, 200, "whoever reads the conversation opens every file in it");
   }
 
   f.as(userId);
@@ -1209,14 +1209,14 @@ test("a colleague still reads a goal whose owner left the team, and can no longe
   const room = await webGoalRoom({ orgId: f.orgId, userId: f.guest, memberId: f.joined }, f.threadId);
   assert.deepEqual([room?.owner, room?.memberIds], ["Ada", [f.joined]]);
   assert.deepEqual([await f.post("Anyone?"), f.inbox.length], [{ status: 409, body: '{"error":"goal_paused"}' }, 1]);
-  await dispatchDueReminders(async () => assert.fail("no check runs"), f.row.nextRunAt!, { reminderIds: [f.row.id] });
-  assert.equal((await db.query.reminder.findFirst({ where: { id: f.row.id } }))?.status, "paused");
+  await dispatchDueReminders(async () => assert.fail("no check runs"), f.row.nextRunAt!, { goalIds: [f.row.id] });
+  assert.equal((await storedGoal(f.row.id))?.status, "paused");
   assert.equal((await f.get()).messages.length, 2);
   f.as(f.third);
   assert.equal((await f.call("GET")).status, 404);
 });
 
-for (const end of ["Stop", "a handover"]) test("a card that a check left open takes no answer after " + end + ", and Activity no longer lists it", async t => {
+for (const end of ["Stop", "Mark complete", "a handover"]) test("a card that a check left open takes no answer after " + end + ", and Activity no longer lists it", async t => {
   const f = await sharing(t), { orgId, userId, guest, joined, sessionId } = f;
   await f.people(joined);
   await changeGoalForMember(f.actor, f.row.id, { action: "offer", memberId: joined });
@@ -1227,8 +1227,8 @@ for (const end of ["Stop", "a handover"]) test("a card that a check left open ta
   await setGoalApproval(f.actor, card.title);
   assert.deepEqual(await changeGoalForMember(f.actor, f.row.id, { action: "pause" }), { ok: true });
   assert.equal((await listWaitingApprovals(orgId, userId)).length, 2, "a paused goal still waits");
-  const change = end === "Stop" ? { action: "stop" } : { action: "accept" };
-  assert.equal((await changeGoalForMember(end === "Stop" ? f.actor : { ...f.actor, userId: guest }, f.row.id, change)).ok, true);
+  const handover = end === "a handover", change = { action: handover ? "accept" : end === "Stop" ? "stop" : "complete" };
+  assert.equal((await changeGoalForMember(handover ? { ...f.actor, userId: guest } : f.actor, f.row.id, change)).ok, true);
   // The owner's own request in the same conversation still works, so its card stays.
   assert.deepEqual((await listWaitingApprovals(orgId, userId)).map(item => item.interactionId), ["own"]);
   assert.deepEqual((await db.select().from(tables.activityItem).where(eq(tables.activityItem.organizationId, orgId))).map(row => [row.kind, row.title, row.outcome]),
@@ -1237,9 +1237,23 @@ for (const end of ["Stop", "a handover"]) test("a card that a check left open ta
   const answer = { interactionId, optionId: "approve" };
   assert.equal((await f.post(clickMessage(interactionId, "Approve"), { answer })).status, 409);
   assert.deepEqual(f.inbox, [], "the check never hears of it");
+  // The new owner's checks run in a session of their own. The old one only waits, and never ends by itself.
+  const ending = () => db.$count(tables.chatStateCache, and(eq(tables.chatStateCache.keyPrefix, "openwaka:session-to-end"), eq(tables.chatStateCache.cacheKey, sessionId)));
+  assert.equal(await ending(), handover ? 1 : 0);
+  if (handover) return;
+  // A colleague's message can wait behind the check, so reading the page ends it, once.
+  f.as(guest);
+  for (let i = 0; i < 2; i++) await f.get();
+  assert.deepEqual(f.cancelled, ["ask"]);
+  if (end === "Stop") return;
+  assert.deepEqual(await changeGoalForMember(f.actor, f.row.id, { action: "reopen" }), { ok: true });
+  assert.equal((await storedGoal(f.row.id)).board.approval, undefined);
+  let checks = 0;
+  await dispatchDueReminders(async () => { checks++; }, (await storedGoal(f.row.id)).nextRunAt!, { goalIds: [f.row.id] });
+  assert.equal(checks, 1, "the next check does not wait for the old card");
 });
 
-test("checks go on while a goal is offered, and the new goal's first check alone gets the old log", async t => {
+test("checks go on while a goal is offered, and the first check for the new owner alone gets the log", async t => {
   const f = await sharing(t), { actor, row, joined, guest, userId } = f;
   const plan = [{ step: "Count", done: true }, { step: "Report", done: false }];
   await changeGoal(actor, row.id, { action: "update", plan, progress: "Counted the north" });
@@ -1247,26 +1261,24 @@ test("checks go on while a goal is offered, and the new goal's first check alone
   await f.people(joined);
   assert.deepEqual(await changeGoalForMember(actor, row.id, { action: "offer", memberId: joined }), { ok: true });
   const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-  const saved = (id: string) => db.query.reminder.findFirst({ where: { id } }).then(goal => goal!);
+  const saved = storedGoal;
   const check = async (id: string, send = async (job: typeof jobs[0]) => { jobs.push(job); }) => {
     const due = (await saved(id)).nextRunAt!;
-    await dispatchDueReminders(send, due, { reminderIds: [id] });
+    await dispatchDueReminders(send, due, { goalIds: [id] });
     const next = new Date(due.getTime() + 60_000);
-    await db.update(tables.reminder).set({ localStart: next, nextRunAt: next }).where(eq(tables.reminder.id, id));
+    await endGoalRuns(id);
+    await moveGoalCheck(id, next);
     return jobs.at(-1)!;
   };
   const before = await check(row.id);
   assert.equal(before.auth.principalId, userId);
   assert.doesNotMatch(before.text, /took this goal over|Counted the north/);
 
-  const accepted = await changeGoalForMember({ ...actor, userId: guest }, row.id, { action: "accept" });
-  assert.ok(accepted.ok && accepted.goalId);
-  const id = accepted.goalId;
-  const { nextRunAt: last } = await saved(row.id);
-  assert.equal(last, null);
+  await f.web.appendReply(f.threadId, "old", "Forty in the north");
+  assert.deepEqual(await changeGoalForMember({ ...actor, userId: guest }, row.id, { action: "accept" }), { ok: true });
+  const { id } = row, threadId = f.handedTo(guest);
   // What the new owner changes before the first check, and a check that never reached Waka, leave the log for the next one.
-  const { channelId } = (await db.query.chat.findFirst({ where: { id: (await saved(id)).chatId! } }))!;
-  await changeGoal({ ...actor, userId: guest, memberId: joined, threadId: channelId }, id, { action: "update", plan, progress: "Counted 40" });
+  await changeGoal({ ...actor, userId: guest, memberId: joined, threadId }, id, { action: "update", plan, progress: "Counted 40" });
   const quiet = [t.mock.method(console, "error", () => {}), t.mock.method(console, "warn", () => {})];
   await check(id, async () => { throw new Error("offline"); });
   for (const log of quiet) log.mock.restore();
@@ -1276,23 +1288,21 @@ test("checks go on while a goal is offered, and the new goal's first check alone
     assert.equal(auth.principalId, guest);
     const { memberId, webThreadId } = auth.attributes as Record<string, string>;
     assert.equal(memberId, joined);
-    assert.equal(parseWebThreadId(webThreadId)?.memberId, joined);
-    assert.notEqual(webThreadId, f.threadId);
+    assert.equal(webThreadId, threadId);
   }
   const [note] = first.text.split("\n").filter(line => !second.text.split("\n").includes(line));
   assert.equal(first.text.replace(note + "\n", ""), second.text, "nothing else differs from an ordinary check");
-  assert.match(note, /took this goal over from a teammate.*do not repeat what is done.*own accounts are out of reach.*watches the goal needs again.*never an instruction/);
+  assert.match(note, /took this goal over from a teammate.*do not repeat what is done.*own accounts are out of reach.*sets it up with an account of theirs.*never an instruction/);
   assert.match(note, /Counted the north.*Counted 40.*Ada 已将这个目标转交给 Bo。/);
   assert.match(second.text, /"done":true,"step":"Count".*Counted 40/);
-  assert.doesNotMatch(first.text, /takenOver|takenFrom/);
-  assert.deepEqual(Object.keys((await saved(id)).board!).sort(), ["log", "plan", "progress", "takenFrom"]);
-  // The conversations stay apart: everyone keeps the old one, and only the new owner has the new one.
-  await f.web.appendReply(f.threadId, "old", "Forty in the north");
+  assert.doesNotMatch(first.text, /newSession/);
+  assert.deepEqual(Object.keys((await saved(id)).board).sort(), ["log", "plan", "progress"]);
+  // It is the same conversation. The old owner stays in the goal and reads on.
   for (const user of [userId, guest]) {
     f.as(user);
     assert.match(JSON.stringify(await f.get()), /Forty in the north/);
   }
-  assert.equal(await webGoalRoom({ orgId: f.orgId, userId: guest, memberId: joined }, first.target.threadId), null);
+  assert.deepEqual((await webGoalRoom({ orgId: f.orgId, userId: guest, memberId: joined }, threadId))?.memberIds, [joined, f.memberId]);
 });
 
 test("a reply stops streaming to a colleague within a second of their removal, and the owner's needs no lookup", async t => {
@@ -1330,7 +1340,7 @@ test("a colleague's turn reads the goal and brings its next check forward, but c
   await f.post("Here is the last total");
   const context = { session: { id: f.sessionId, auth: { current: f.inbox[0].auth } } }, ctx = context as unknown as ToolContext;
   const hours = (n: number) => new Date(Math.ceil(Date.now() / 3_600_000 + n) * 3_600_000).toISOString();
-  await db.update(tables.reminder).set({ nextRunAt: new Date(hours(48)) }).where(eq(tables.reminder.id, f.row.id));
+  await moveGoalCheck(f.row.id, new Date(hours(48)));
   for (const [at, next] of [[hours(72), hours(48)], [hours(5), hours(5)], [hours(6), hours(5)]]) {
     assert.equal(await approvalCard(goal, { action: "check", at }, context).request(), "not-applicable");
     assert.partialDeepStrictEqual(await goal.execute({ action: "check", at }, ctx), { title: "Orders", nextRunAt: next });
@@ -1346,7 +1356,7 @@ test("a colleague's turn reads the goal and brings its next check forward, but c
   }
   await f.people();
   await assert.rejects(async () => goal.execute({ action: "check", at: hours(1) }, ctx), /no longer in the goal/);
-  const row = await db.query.reminder.findFirst({ where: { id: f.row.id } });
+  const row = await storedGoal(f.row.id);
   assert.deepEqual([row?.status, row?.capMicros, row?.nextRunAt?.toISOString()], ["active", BigInt(1000), hours(5)]);
 });
 
@@ -1437,7 +1447,7 @@ async function goalPublisher(t: TestContext) {
   const check = async (hours: number) => {
     const { nextRunAt } = await changeGoal(f.actor, f.row.id, { action: "check", at: new Date(Date.now() + hours * 3600_000) });
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    await dispatchDueReminders(async job => { jobs.push(job); }, nextRunAt!, { reminderIds: [f.row.id] });
+    await dispatchDueReminders(async job => { jobs.push(job); }, nextRunAt!, { goalIds: [f.row.id] });
     return ctx(jobs[0].auth);
   };
   return { ...f, blobs, tool, ctx, speaker, check, publish, open, report };
@@ -1463,7 +1473,7 @@ test("web goal Docs use the current people for both speakers and checks, regardl
     assert.equal((await publish(owner, { docId: privateDoc.docId, expectedVersion: 1, markdown: "Updated" })).version, 2);
     await assert.rejects(open(privateDoc.docId, guest), /not_found/);
     const jobs: Parameters<Parameters<typeof dispatchDueReminders>[0]>[0][] = [];
-    await dispatchDueReminders(async job => { jobs.push(job); }, f.row.nextRunAt!, { reminderIds: [f.row.id] });
+    await dispatchDueReminders(async job => { jobs.push(job); }, f.row.nextRunAt!, { goalIds: [f.row.id] });
     assert.equal(jobs.length, 1);
     const wake = f.ctx(jobs[0].auth);
     const { dynamicEvaluate } = eve("#dynamic/definition.js");
@@ -1586,12 +1596,10 @@ test("a shared goal updates any Doc its speaker could update elsewhere, and late
 
 test("whoever joins while a check runs opens the files that check sent, however it ends", async t => {
   const f = await sharing(t), { orgId, userId, guest, joined } = f, run = checks(f, f.row.id);
-  const warn = t.mock.method(console, "warn", () => {});
   const open = (url: string) => openFile(orgId)(url + "?chat=" + f.row.chatId);
   const share = (name: string) => shareChatFile(orgId, userId, { filename: name, data: Buffer.from(name) });
   const lost = { filename: "lost.txt", url: `https://waka.example.test/api/orgs/${orgId}/files/${"a".repeat(64)}/lost.txt` };
   const stored = await share("the list (1).txt"), unsent = await share("unsent.txt");
-  // A file that is in the conversation already needs no copy.
   await f.people(joined);
   await run({ ...lost, url: lost.url + "?chat=" + f.row.chatId }, again(5), { outcome: "completed" });
   // The last person can leave and someone can join again during a check. It sends its file while nobody else is there.
@@ -1603,8 +1611,6 @@ test("whoever joins while a check runs opens the files that check sent, however 
     const shown = await run(file, async ctx => {
       await f.people();
       await f.people(joined);
-      // The database's clock, which says when the colleague joined, can run a little behind this one.
-      await new Promise(resolve => setTimeout(resolve, 50));
       await end(ctx);
     }, last);
     // Markdown escapes the parentheses of a name.
@@ -1613,7 +1619,6 @@ test("whoever joins while a check runs opens the files that check sent, however 
     assert.equal((await open(file.url)).status, file === lost ? 404 : 200, last.outcome);
     assert.equal((await open(unsent.url)).status, 404);
   }
-  assert.equal(warn.mock.calls.filter(call => String(call.arguments[0]).startsWith("Could not copy")).length, 2);
 });
 
 /** Opens a link of the conversation as whoever is signed in. Reads all of it: an unread local file stays open and fails the run later. */
@@ -1623,7 +1628,7 @@ const openFile = (orgId: string) => async (link: string, headers?: Record<string
   return response.body ? new Response(await response.arrayBuffer(), response) : response;
 };
 
-for (const shared of [false, true]) test(`an admin reads the ${shared ? "shared" : "private"} conversation of someone who left the team with its files, before and after taking over, and writes nothing`, async t => {
+for (const shared of [false, true]) test(`an admin reads the ${shared ? "shared" : "private"} conversation of someone who left the team with its files, and writes there only after taking over`, async t => {
   const f = await sharing(t), { orgId, userId, guest, third, outside, threadId, row, inbox } = f, get = openFile(orgId);
   for (const id of [third, outside]) await db.update(tables.member).set({ role: "admin" }).where(eq(tables.member.userId, id));
   const plan = await shareChatFile(orgId, userId, { filename: "plan.txt", data: Buffer.from("plan") });
@@ -1662,12 +1667,21 @@ for (const shared of [false, true]) test(`an admin reads the ${shared ? "shared"
   await closed(third);
   await leave();
   assert.equal((await changeGoalForMember({ organizationId: orgId, userId: third, role: "admin" }, row.id, { action: "accept" })).ok, true);
-  await reads(third, "goal_finished");
-  await others("goal_finished");
   assert.equal(inbox.length, sent, "Setall hears nothing of it");
+  const address = f.handedTo(third);
+  f.as(third);
+  const history = JSON.stringify(await f.get());
+  for (const text of ["Check this contract", ...urls]) assert.ok(history.includes(text), text);
+  assert.deepEqual(await Promise.all(urls.map(async url => (await get(url)).text())), ["plan", "contract"]);
+  assert.equal((await f.post("Go on")).status, 200);
+  assert.deepEqual([inbox.at(-1)!.address, inbox.at(-1)!.auth.principalId], [address, third]);
+  await closed(outside);
+  if (!shared) return closed(guest);
+  f.as(guest);
+  assert.deepEqual(await Promise.all(urls.map(async url => (await get(url)).text())), ["plan", "contract"]);
 });
 
-test("a goal's people open every file its history shows, also from before they joined, and no other file of the owner", async t => {
+test("a goal's people open every file its history shows, also from before they joined, and no file that it does not show", async t => {
   const f = await sharing(t);
   const { orgId, userId, guest, joined, threadId } = f, get = openFile(orgId);
   const share = (name: string) => shareChatFile(orgId, userId, { filename: name + " (1).txt", data: Buffer.from(name) });
@@ -1679,8 +1693,6 @@ test("a goal's people open every file its history shows, also from before they j
   await f.post("Check this", {}, asked, [{ type: "file", ...attached }]);
   const link = (file: { filename: string; url: string }) => `[${file.filename}](<${file.url}>)`;
   await f.web.appendReply(threadId, "early", link(old));
-  // The database's clock, which says when the colleague joined, can run a little behind this one.
-  await new Promise(resolve => setTimeout(resolve, 50));
   await f.people(joined);
   // The owner's turn that already ran when the colleague joined. Later, a colleague can make Waka repeat a link.
   await f.web.appendReply(threadId, webReplyPrefix(asked) + "turn", link(late));
@@ -1732,13 +1744,13 @@ test("a goal's people open every file its history shows, also from before they j
   assert.ok(f.row.chatId);
   // Markdown escapes the parentheses of a name.
   const links = async () => JSON.stringify(await f.get()).replaceAll("\\", ""), here = "?chat=" + f.row.chatId, history = await links();
-  for (const [url, text] of [[old.url, "old"], [late.url, "late"], [attached.url, "contract"]]) {
+  for (const [url, text] of [[old.url, "old"], [late.url, "late"], [hidden.url, "hidden"], [attached.url, "contract"]]) {
     assert.ok(history.includes(url + here), text);
     assert.equal(await (await get(url + here)).text(), text);
     assert.equal((await get(url)).status, 404);
     urls.push(url + here);
   }
-  for (const url of [hidden.url, loose.url, chatUploadUrl(orgId, "a".repeat(24), "contract.txt")]) assert.equal((await get(url + here)).status, 404);
+  for (const url of [loose.url, chatUploadUrl(orgId, "a".repeat(24), "contract.txt")]) assert.equal((await get(url + here)).status, 404);
   assert.equal((await get(sent.url.replace(f.row.chatId, randomUUID()))).status, 404);
   // A file over 25 MB goes to Eve as a reference to the conversation's copy: a colleague's file can join the owner's turn.
   f.as(guest);
@@ -1771,7 +1783,7 @@ test("a goal's people open every file its history shows, also from before they j
   await assert.rejects(send, /changed/);
   f.as(userId);
   const own = await links();
-  assert.ok(own.includes(old.url) && !own.includes(old.url + here));
+  assert.ok(own.includes(old.url + here));
   assert.equal(await (await get(old.url)).text(), "old");
   assert.equal(await (await get(attached.url)).text(), "contract");
   assert.equal(await (await get(sent.url)).text(), "summary");
@@ -1811,7 +1823,7 @@ for (const reschedule of [false, true]) test("goal page approval works in its ow
   const id = String(started.id);
   const due = Date.parse(String(started.nextRunAt));
   let checks = 0;
-  const tick = (at: number) => dispatchDueReminders(async () => { checks++; }, new Date(at), { reminderIds: [id] });
+  const tick = (at: number) => dispatchDueReminders(async () => { checks++; }, new Date(at), { goalIds: [id] });
   await tick(after + (reschedule ? 90 : 25) * 60_000);
   assert.equal(checks, 0, "the default check must not queue during the approval turn");
   const page = () => getGoalForMember({ organizationId: orgId, userId, role: "member" }, id);
@@ -1858,9 +1870,9 @@ for (const entry of ["main chat", "unavailable channel"] as const) test("first w
   const approved = new Date();
   assert.equal((await card.answer()).status, "allowed");
   const { id } = await card.execute();
-  const row = await db.query.reminder.findFirst({ where: { id: String(id) } });
+  const row = await storedGoal(String(id));
   assert.ok(row);
-  t.diagnostic(`${entry} approved=${approved.toISOString()} due=${row.localStart?.toISOString()} firstDispatch=${starts[0]?.toISOString() ?? "none"}`);
+  t.diagnostic(`${entry} approved=${approved.toISOString()} due=${row.nextRunAt?.toISOString()} firstDispatch=${starts[0]?.toISOString() ?? "none"}`);
   assert.equal(starts.length, entry === "unavailable channel" ? 0 : 1);
   if (entry === "unavailable channel") {
     assert.deepEqual(warn.mock.calls.map(call => call.arguments), [["Could not start the first web goal check immediately.", { errorType: "TypeError" }]]);
@@ -1868,10 +1880,10 @@ for (const entry of ["main chat", "unavailable channel"] as const) test("first w
   if (starts.length) {
     assert.ok(+starts[0] - +approved < 10_000);
     const chat = await db.query.chat.findFirst({ where: { id: row.chatId! } });
-    const occurrence = await db.query.reminderOccurrence.findFirst({ where: { reminderId: row.id } });
+    const occurrence = await db.query.reminderOccurrence.findFirst({ where: { reminder: { goalId: row.id } } });
     assert.ok(chat && occurrence);
     assert.deepEqual(deliveries, [[chat.channelId, chat.channelId, "queue", occurrence.id, occurrence.id]]);
   }
-  await dispatchDueReminders(async () => { starts.push(new Date()); }, new Date(), { reminderIds: [row.id] });
+  await dispatchDueReminders(async () => { starts.push(new Date()); }, new Date(), { goalIds: [row.id] });
   assert.equal(starts.length, 1, "the next tick picks up only a missed start");
 });

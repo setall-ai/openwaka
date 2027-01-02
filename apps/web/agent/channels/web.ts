@@ -10,7 +10,7 @@ import {
   billingEnabled,
   db,
   checkTaskDiscussion,
-  ensureGoalCheck,
+  ensureGoalTask,
   finishEventRun,
   generateNextStepToken,
   GOOGLE_COMMENT_HOLD_MS,
@@ -56,7 +56,6 @@ import { finishCommentRun, holdCommentRun } from "../lib/google-comments";
 import { commentRun, type MemberAuth } from "../lib/tool-support";
 import { verifyWebScheduledRun } from "../lib/web-scheduled";
 import { sessionIdentity } from "../lib/identity";
-import { copyToConversation } from "../../lib/api/chat-file";
 import { isNextStepEnabled } from "../../lib/api/team-settings";
 import { authBaseURL } from "../../lib/auth/origin";
 import { currentLink } from "../../lib/previous-hosts";
@@ -148,7 +147,8 @@ const WEB_HISTORY_TTL_MS = 90 * 24 * 60 * 60 * 1000;
 /** The turn that took in this person's latest message, kept until it settles. `since` is when it took that message in. */
 type ActiveTurn = { sessionId: string; turnId: string; receipts: string[]; memberId?: string; messageId?: string; since?: number; shared?: boolean };
 /** What a goal conversation waits on. A check has its own issuer, so Eve holds the owner's messages back while a request of a check is open. */
-type GoalPrompt = { id: string; check?: GoalCheck; /** The session in which the owner's own turn asks this question. */ asks?: string };
+type GoalPrompt = { id: string; check?: GoalCheck; /** The session in which the owner's own turn asks this question. */ asks?: string;
+  /** The check whose request this was, when its goal ended or was marked complete meanwhile. */ over?: GoalCheck };
 /** `shared`: the goal had colleagues when the check started, so it works without the owner's private files. */
 type GoalCheck = { sessionId: string; turnId: string; question: boolean; shared?: boolean; request: PendingApprovalRecord };
 const WEB_SIGN_IN_SETTLED_PREFIX = "sign-in-settled:";
@@ -625,9 +625,6 @@ const bridge = chatSdkChannel({
             if (!body.trim()) return;
             await verifyWebScheduledRun(sessionIdentity({ current: auth }), id, String(webThreadId));
             await appendReply(String(webThreadId), messageId, body);
-            // After the reply, so nobody who joins in between is missed.
-            if (files.length) await shareFiles(auth, String(webThreadId), files)
-              .catch(() => console.warn("Could not copy the files of a check for the people of its goal"));
           };
           if (error) {
             await failScheduledRun(id, error, message => appendReply(String(webThreadId), id, message));
@@ -920,7 +917,7 @@ async function answeredGoal({ goalId, threadId, owner }: OutsideAnswer) {
   await state.connect();
   const [member, goal] = await Promise.all([webMemberById(owner.memberId), webGoal(threadId)]);
   if (member?.orgId !== owner.orgId || member.userId !== owner.userId || parseWebThreadId(threadId)?.memberId !== member.memberId ||
-      goal?.id !== goalId || goal.createdByUserId !== member.userId) return "ended";
+      goal?.id !== goalId || goal.ownerUserId !== member.userId) return "ended";
   if (goal.status !== "active") return goal.status === "paused" ? "paused" : "ended";
   return { member, goal, room: await webGoalRoom(member, threadId) };
 }
@@ -1040,17 +1037,10 @@ export async function answerGoalQuestion(from: OutsideAnswer, { question, waitin
   await sendWords(from, found, words, question ? thisQuestion(question) : "an earlier question of the goal, which now asks: " + JSON.stringify(board.waitingFor), to);
 }
 
-/** A file that a check sent while nobody was added is in the owner's folder. Whoever joined before the reply opens a copy. */
-async function shareFiles(auth: NonNullable<MemberAuth["current"]>, threadId: string, files: { url: string }[]) {
-  const owner = sessionIdentity({ current: auth }), room = await webGoalRoom(owner, threadId);
-  const own = files.filter(({ url }) => !new URL(url).searchParams.has("chat"));
-  if (room) await Promise.all(own.map(({ url }) => copyToConversation(owner.orgId, owner.userId!, room.chatId, url)));
-}
-
 /** What a goal conversation waits on, until the first answer. Eve can take a moment longer to record that answer. */
 async function openPrompt(threadId: string) {
   const prompt = parseWebThreadId(threadId)?.conversation ? await state.get<GoalPrompt>(`prompt:${threadId}`) : null;
-  return prompt && !await state.get(answeredKey(threadId, prompt.id)) ? prompt : null;
+  return prompt && !prompt.over && !await state.get(answeredKey(threadId, prompt.id)) ? prompt : null;
 }
 
 /** Whether the page of a goal still takes an answer to this request. */
@@ -1101,7 +1091,7 @@ async function yieldToMessage(threadId: string) {
   });
   // The question may still need its answer, so the goal does not wait for a check that is days away.
   const goal = own ? null : await openWebGoal(threadId);
-  if (goal) await ensureGoalCheck(owner.orgId, goal.id, 0, true);
+  if (goal) await ensureGoalTask(owner.orgId, goal.id, 0, true);
 }
 
 /** Whether Waka still has to read the last message of this person in a goal, in any session or only in `session`. */
@@ -1601,9 +1591,7 @@ async function history(request: Request, args: RouteHandlerArgs<ChannelState>) {
   const place = await conversationOf(member, query.get("conversation"));
   if (!place) return Response.json({ error: "not_found" }, { status: 404 });
   const { threadId, room, jobId, job } = place;
-  // The goal ended on its page. What a colleague wrote behind a waiting check gets its word only once that check is closed.
-  const ended = room && !["active", "paused"].includes(room.status) && await openPrompt(threadId);
-  if (ended) await closeCheck(threadId, ended, args).catch(() => console.warn("Could not close the check of an ended goal"));
+  await closeEndedCheck(threadId, args);
   const watching = new Set(query.getAll("watch"));
   // Read settlement before history so a just-finished delivery cannot hide a concurrently appended reply.
   const pending: string[] = [];
@@ -1626,8 +1614,9 @@ async function history(request: Request, args: RouteHandlerArgs<ChannelState>) {
     WHERE key_prefix = 'web' AND cache_key LIKE 'held:%' AND right(cache_key, ${threadId.length + 1}) = ${":" + threadId} AND expires_at > now()`, "objects");
   const waiting = (interactionId: string) => held.some(row => row.cache_key === heldKey(threadId, interactionId)) &&
     !answered.some(row => row.cache_key === answeredKey(threadId, interactionId));
-  // A file from before the goal was shared is in the owner's folder. Its link names the conversation that shows it.
-  const opens = (url: string) => room && !url.includes("?") ? `${url}?chat=${room.chatId}` : url;
+  // A file from before the goal was shared or changed its owner can be in one person's folder. Its link names the conversation that shows it.
+  const shownIn = room?.chatId ?? (parseWebThreadId(threadId)?.conversation ? (await webGoal(threadId))?.chatId : undefined);
+  const opens = (url: string) => shownIn && !url.includes("?") ? `${url}?chat=${shownIn}` : url;
   const messages: ReturnType<typeof uiMessage>[] = [];
   const clicked = new Set<string>();
   // Concurrent retries can carry the same quoted question.
@@ -1777,6 +1766,12 @@ async function closeCheck(threadId: string, { id, check }: GoalPrompt, args: Rou
   });
 }
 
+/** The goal ended on its page. What someone wrote behind a waiting check gets its word only once that check is closed. */
+async function closeEndedCheck(threadId: string, args: RouteHandlerArgs<ChannelState>) {
+  const prompt = parseWebThreadId(threadId)?.conversation ? await state.get<GoalPrompt>(`prompt:${threadId}`) : null;
+  if (prompt?.over) await closeCheck(threadId, { ...prompt, check: prompt.over }, args).catch(() => console.warn("Could not close the check of an ended goal"));
+}
+
 /** The adapter's chat endpoint, marked so proxies that compress responses (such as `next dev`'s) don't buffer the stream. */
 async function chat(request: Request, args: RouteHandlerArgs<ChannelState>) {
   const route = bridge.channel.routes.find((candidate) => candidate.method === "POST");
@@ -1814,6 +1809,7 @@ async function chat(request: Request, args: RouteHandlerArgs<ChannelState>) {
     if (!room.participant) return Response.json({ error: "not_in_goal" }, { status: 409 });
   }
   await state.connect();
+  await closeEndedCheck(threadId, args);
   const goal = parseWebThreadId(threadId)?.conversation;
   const open = room ? null : await openPrompt(threadId);
   // A paused or ended goal does nothing with an answer to its check. Its card keeps for Resume, until the owner writes.

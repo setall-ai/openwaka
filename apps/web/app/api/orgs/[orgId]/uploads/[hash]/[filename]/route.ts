@@ -1,4 +1,4 @@
-import { conversationUploadOwner, memberFileResponse } from "@/lib/api/chat-file";
+import { conversationUploadKey, memberFileResponse } from "@/lib/api/chat-file";
 import { chatUploadKey } from "@/lib/api/chat-upload";
 import { json, requireOrgMember } from "@/lib/api/org-context";
 
@@ -13,7 +13,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ orgI
   const ctx = await requireOrgMember(request, orgId);
   if (!ctx.ok) return json({ error: ctx.error }, ctx.status);
   const chatId = new URL(request.url).searchParams.get("chat");
-  const userId = chatId === null ? ctx.actor.userId : await conversationUploadOwner(orgId, ctx.actor.userId, chatId, hash, filename);
-  const key = userId && chatUploadKey(orgId, userId, hash, filename);
-  return (key && await memberFileResponse(request, key, filename, userId === ctx.actor.userId ? undefined : hash)) || json({ error: "not_found" }, 404);
+  const file = chatId === null ? { key: chatUploadKey(orgId, ctx.actor.userId, hash, filename), own: true }
+    : await conversationUploadKey(orgId, ctx.actor.userId, chatId, hash, filename);
+  return (file?.key && await memberFileResponse(request, file.key, filename, file.own ? undefined : hash)) || json({ error: "not_found" }, 404);
 }

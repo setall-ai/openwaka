@@ -1514,7 +1514,7 @@ export async function reminderTools(ctx: DynamicContext) {
             }
             if (discussion) prepareDiscussionEdit(locked, update.patch, new Date());
             await assertLockedReminderUpdateAllowed(tx, actor, locked, { ...patch, actions });
-            if (patch.instruction !== undefined && patch.instruction !== locked.instruction && locked.capMicros === null &&
+            if (patch.instruction !== undefined && patch.instruction !== locked.instruction &&
                 locked.kind === "once" && locked.visibility === "personal") {
               stoppedReplyAlerts = !!await tx.query.eventHandler.findFirst({
                 where: { organizationId: actor.organizationId, reminderId: id, status: "active", instruction: locked.instruction },

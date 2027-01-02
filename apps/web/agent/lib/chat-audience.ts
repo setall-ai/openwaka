@@ -5,14 +5,15 @@ import { resolveSlackChannelPolicy } from "../../lib/slack-channel-policy";
 import { slackConnectionForTeam } from "../../lib/slack-connection";
 import { patientTeamsCheck, teamsChecked, teamsUnanswered, teamsVerificationDeadline } from "./teams-channel-members";
 import { verifiedTeamsConversation } from "./teams-directory";
-import { scheduledTeamsPrincipal, teamsRun } from "./teams-scheduled";
+import type { SessionIdentity } from "./identity";
+import { readTeamsDestination, scheduledTeamsPrincipal, teamsRun } from "./teams-scheduled";
 import { isGoalWake } from "./goal-auth";
 import { hasSlackReview } from "./slack-external-review";
 import { slackThreadTarget } from "./slack-auth";
 import { readSlackRoom, slackChannelMembers, SLACK_VERIFICATION_MS, slackUnanswered, slackWorthRetrying, verifiedSlackAudience, type CanvasComment, type SlackAudience } from "./slack-channel-meta";
 import { resolveSlackMember, scheduledSlackMember } from "./slack-member";
 import { isExternalSlackSender, isSlackGuest, memberScope, requireMember, verifiedExternalSlackRoom, type MemberAuth } from "./tool-support";
-import { webGoalReportsPrivately, webGoalRoom } from "./web-conversation";
+import { webGoal, webGoalRoom } from "./web-conversation";
 
 export type SlackReviewRecipient = { userId: string; memberId: string; slackUserId: string };
 type ChatAudience = {
@@ -247,7 +248,7 @@ export async function chatAudience(auth: MemberAuth, readScope?: AbortSignal | {
   if (principal.authenticator !== "waka-slack" && principal.authenticator !== "waka-teams") {
     return ["waka-web", "waka-telegram", "waka-whatsapp", "waka-imessage", "waka-email"].includes(principal.authenticator) ? { audience: "direct", teamAllowed: true } : unknown;
   }
-  const key = principalCacheKey(principal) + (auth.refusedSlackGoal ? "\0reply" : "");
+  const key = principalCacheKey(principal);
   if (readScope instanceof AbortSignal) {
     readScope.throwIfAborted();
     let cache = signalReads.get(readScope);
@@ -442,13 +443,23 @@ export function brandGuidanceAllowed(auth: MemberAuth, room: ChatAudience) {
   return false;
 }
 
+/** The Teams group chat or channel that gets the result, or null for a goal that reports to its owner alone. */
+export function goalRoom(postTo: string | null | undefined) {
+  const place = postTo ? readTeamsDestination(postTo) : null;
+  return place?.chatType === "group" ? JSON.stringify([place.fields.teamsConnectionId, place.room]) : null;
+}
+
+/** Whether anyone besides its owner reads what a web goal finds: people it is shared with, or the Teams room it reports to. */
+export async function goalHasReaders(identity: SessionIdentity, threadId: string) {
+  return !!goalRoom((await webGoal(threadId))?.postTo) || !!await webGoalRoom(identity, threadId);
+}
+
 /** A goal may acquire readers while Slack is answering. Keep private channel data out of shared results. */
 export async function privateWebSlackChat(auth: MemberAuth) {
   const member = memberScope(auth);
   const attrs = auth.current?.attributes;
   if (!member || !attrs || attrs.webAudience) return false;
-  return isGoalWake(auth.current) ? webGoalReportsPrivately(member, attrs)
-    : !await webGoalRoom(member, String(attrs.webThreadId));
+  return !await goalHasReaders(member, String(attrs.webThreadId));
 }
 
 export function isWebSlackCaller(current: MemberAuth["current"]) {

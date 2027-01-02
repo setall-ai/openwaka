@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { syncSubscription } from "../../lib/app-subscriptions";
-import { claimTeamsEvent, db, enqueueEvent, receivedSlackWebGoal, finishEventRun, goalEventIds, resolveScheduledTarget, WHATSAPP_AWAITING_REPLY, openChannelSecret, startEventRun, startSlackEventTurn, tables } from "@waka/db";
+import { claimTeamsEvent, db, enqueueEvent, receivedSlackWebGoal, finishEventRun, resolveScheduledTarget, WHATSAPP_AWAITING_REPLY, openChannelSecret, startEventRun, startSlackEventTurn, tables, type GoalEvent } from "@waka/db";
 import { and, eq, isNull, or } from "drizzle-orm";
 import { calls } from "eve/events";
 import type { RouteHandlerArgs } from "eve/channels";
@@ -9,7 +9,7 @@ import { captureProductEvent } from "../../lib/analytics/product-server";
 import { emailLocale } from "../../lib/locale";
 import { telegramBotToken } from "../../lib/telegram-bot";
 import { postGoalPaused } from "./goals";
-import { dispatchScheduledTurn, scheduledAuth, type SlackGoalMessage } from "./scheduled-run";
+import { dispatchScheduledTurn, scheduledAuth } from "./scheduled-run";
 import { failureCopy, finishScheduledRun } from "./scheduled-result";
 import { recordScheduledReply } from "./scheduled-delivery";
 import { eventChannelTarget } from "./event-destination";
@@ -277,21 +277,17 @@ function parseEvent(body: string): unknown {
 
 export async function dispatchEvents(
   to: Send, runs: readonly { id: string }[], payload: string,
-  { runScript: run = runEventScript, slack, webhookAuth }: { runScript?: typeof runEventScript; slack?: SlackGoalMessage; webhookAuth?: "hmac_sha256" | "shared_token" } = {},
+  { runScript: run = runEventScript, slack, webhookAuth }: { runScript?: typeof runEventScript; slack?: Omit<NonNullable<GoalEvent["slack"]>, "runId">; webhookAuth?: "hmac_sha256" | "shared_token" } = {},
 ) {
   const event = parseEvent(payload);
   await Promise.all(runs.map(async ({ id }) => {
     try {
-      const job = await startEventRun(id, syncSubscription, event);
+      const job = await startEventRun(id, syncSubscription, event, { webhookAuth, slack: slack && { ...slack, runId: id } });
       if (!job) return;
       if (job.pausedGoalId !== undefined) return await postGoalPaused(job.pausedGoalId, "access");
       if ("scheduled" in job && job.scheduled) {
         const { reminderSender } = await import("../schedules/reminders");
-        const app = job.sourceKind === "app" ? event as { triggerId?: string; payload?: unknown } : null;
-        const { ids, omitted } = goalEventIds(app ? app.payload : event, app?.triggerId === "gmail.on_message_received", job.matched);
-        const sent = await dispatchScheduledTurn(reminderSender(to), job.scheduled, job, {
-          ids: { sourceId: job.item.sourceId, trigger: app?.triggerId ?? job.sourceKind, ...ids }, omitted, matched: job.matched, webhookAuth,
-        }, job.sourceKind === "slack_channel" && slack ? { ...slack, runId: id } : undefined);
+        const sent = await dispatchScheduledTurn(reminderSender(to), job.scheduled, job);
         // The handler's work ends on queue admission, even when the conversation is waiting for approval.
         await settle(id, sent ? "completed" : "skipped");
         return;

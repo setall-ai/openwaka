@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { join } from "node:path";
 
 import { startFakeSlack } from "../fake-slack.mjs";
+import { insertGoal } from "../goals.mjs";
 import { seedDocHtml, test } from "../harness.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -126,12 +127,8 @@ async function seedUnifiedWorkspace(t) {
         members.get(user),
       ],
     );
-    await t.query(
-      `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-        kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-$12*interval '1 hour',now()-$13*interval '1 minute')`,
-      [id, team.id, user.userId, chatId, title, board.doneWhen ?? title, cap * CREDIT, JSON.stringify({ log: [], ...board }), status, next, visibility, createdHoursAgo, ++seq],
-    );
+    await insertGoal(t, { id, teamId: team.id, userId: user.userId, chatId, title, instruction: board.doneWhen, capMicros: cap * CREDIT, board, status, next, visibility,
+      created: hoursFromNow(-createdHoursAgo), updated: hoursFromNow(-++seq / 60) });
     for (const person of participants) {
       await t.query(
         'INSERT INTO chat_participant ("organizationId","chatId","memberId") VALUES ($1,$2,$3)',
@@ -313,6 +310,7 @@ async function seedUnifiedWorkspace(t) {
     spent: 120,
     createdHoursAgo: 2,
     board: {
+      pausedFor: "credits",
       doneWhen: "汇总本季度 50 位重点客户",
       plan: [
         { step: "导出 CRM 客户", done: true },
@@ -982,12 +980,8 @@ test(
         'INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
         [chatId, team.id, "web", `web:${members.get(user)}:${conv}`, "p2p", members.get(user)],
       );
-      await t.query(
-        `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-          kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-$12*interval '1 hour',now()-$13*interval '1 minute')`,
-        [id, team.id, user.userId, chatId, title, board.doneWhen ?? title, cap * CREDIT, JSON.stringify({ log: [], ...board }), status, next, visibility, createdHoursAgo, ++seq],
-      );
+      await insertGoal(t, { id, teamId: team.id, userId: user.userId, chatId, title, instruction: board.doneWhen, capMicros: cap * CREDIT, board, status, next, visibility,
+        created: hoursFromNow(-createdHoursAgo), updated: hoursFromNow(-++seq / 60) });
       if (spent > 0) {
         const turn = randomUUID();
         await t.query(
@@ -1163,12 +1157,12 @@ test(
 
       // A question answered elsewhere leaves the open dialog by itself, without a reload or a return to the page.
       const waitingBoard = { log: [], doneWhen: "完成 B", plan: [{ step: "第一步", done: false }], waitingFor: "周几开会", waitingSince: new Date().toISOString() };
-      await t.query("UPDATE reminder SET board = $2 WHERE id = $1", [activeB, JSON.stringify(waitingBoard)]);
+      await t.query("UPDATE goal SET board = $2 WHERE id = $1", [activeB, JSON.stringify(waitingBoard)]);
       await page.goto(`${web.url}/goals`);
       await page.locator(`button[data-goal-row-key="goal:${activeB}"]`).click();
       const question = page.getByRole("dialog").getByText("等你回答：周几开会").first();
       await question.waitFor({ timeout: 30_000 });
-      await t.query("UPDATE reminder SET board = $2 WHERE id = $1", [activeB, JSON.stringify({ ...waitingBoard, waitingFor: undefined, waitingSince: undefined })]);
+      await t.query("UPDATE goal SET board = $2 WHERE id = $1", [activeB, JSON.stringify({ ...waitingBoard, waitingFor: undefined, waitingSince: undefined })]);
       await question.waitFor({ state: "detached", timeout: 15_000 });
       await page.getByRole("dialog").getByText("双击验证目标 B").first().waitFor();
 
@@ -1344,9 +1338,8 @@ test("unified tasks pause and resume a goal from main chat", async t => {
   const chat = randomUUID(), id = randomUUID();
   await t.query('INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
     [chat, team.id, "web", `web:${member}:goal-${id}`, "p2p", member]);
-  await t.query(`INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",
-    kind,"localStart","contextMode","timeZone","updatedAt",visibility) VALUES ($1,$2,$3,$4,$5,$5,100000,$6,'active',now()+interval '1 day','once',date_trunc('minute',now()),'conversation','UTC',now(),'personal')`,
-    [id, team.id, owner.userId, chat, "Book five interviews", { log: [], plan: [{ step: "Invite customers", done: false }] }]);
+  await insertGoal(t, { id, teamId: team.id, userId: owner.userId, chatId: chat, title: "Book five interviews", capMicros: 100_000,
+    next: new Date(Date.now() + 86_400_000), board: { plan: [{ step: "Invite customers", done: false }] } });
   const { PORT, BETTER_AUTH_URL, WAKA_NEXT_DIST_DIR, ...env } = t.stack.env;
   const web = await t.stack.startWeb("chat-goals", {
     ...env, NODE_OPTIONS: env.NODE_OPTIONS + " --import=" + fileURLToPath(new URL("../count-model-calls.mjs", import.meta.url)),
@@ -1393,7 +1386,7 @@ test(
     const checked = await ws.seedGoal(ws.ada, { ...active, title: "确认周五到场人数", cap: 1237, spent: 322 });
     const endCheck = async (id) => {
       const [run] = await t.query(
-        'SELECT r."chatId",o."messageId" FROM reminder r JOIN reminder_occurrence o ON r.id=o."reminderId" WHERE r.id=$1', [id],
+        'SELECT g."chatId",o."messageId" FROM goal g JOIN reminder_occurrence o ON g.id=o."reminderId" WHERE g.id=$1', [id],
       );
       await t.query(
         `INSERT INTO message (id,"organizationId","chatId",role,parts,status,"turnId","finishedAt") VALUES ($1,$2,$3,'assistant','[]','done',$4,now())`,

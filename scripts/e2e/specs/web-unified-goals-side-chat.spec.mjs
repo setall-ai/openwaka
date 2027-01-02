@@ -14,6 +14,7 @@ import { copyFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 
 import { startFakeSlack } from "../fake-slack.mjs";
+import { insertGoal } from "../goals.mjs";
 import { seedDocHtml, test } from "../harness.mjs";
 
 const DESKTOP = { width: 1440, height: 900 };
@@ -164,12 +165,8 @@ test("unified goals side chat: coexistence, highlight parity, permissions, legac
         members.get(user),
       ],
     );
-    await t.query(
-      `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-        kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,'once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-$12*interval '1 hour',now()-$13*interval '1 minute')`,
-      [id, team.id, user.userId, chatId, title, board.doneWhen ?? title, 500 * CREDIT, JSON.stringify({ log: [], ...board }), status, next, visibility, createdHoursAgo, ++seq],
-    );
+    await insertGoal(t, { id, teamId: team.id, userId: user.userId, chatId, title, instruction: board.doneWhen, capMicros: 500 * CREDIT, board, status, next, visibility,
+      created: hoursFromNow(-createdHoursAgo), updated: hoursFromNow(-++seq / 60) });
     for (const person of participants) {
       await t.query(
         'INSERT INTO chat_participant ("organizationId","chatId","memberId") VALUES ($1,$2,$3)',
@@ -342,7 +339,7 @@ test("unified goals side chat: coexistence, highlight parity, permissions, legac
     const onAnswer = async ({ said, convKey }) => {
       if (convKey === webWaiting.conv && (said.includes("约周六") || said.includes("可以"))) {
         await t.query(
-          `UPDATE reminder
+          `UPDATE goal
              SET board = jsonb_set(board - 'waitingFor' - 'waitingSince', '{progress}', '"已约好 5 / 10 场"')
            WHERE id = $1`,
           [webWaiting.id],
@@ -762,28 +759,16 @@ test("unified goals side chat narrow (<1100px): title-to-detail, Esc stack, Tab/
       'INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
       [chatId, team.id, "web", `web:${memberId}:${conv}`, "p2p", memberId],
     );
-    await t.query(
-      `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-        kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'active',$9,'personal','once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-interval '24 hour',now())`,
-      [
-        id,
-        team.id,
-        ada.userId,
-        chatId,
-        title,
-        title,
-        500 * CREDIT,
-        JSON.stringify({
-          doneWhen: title,
-          plan: [{ step: "推进中", done: false }],
-          progress: "进行中 1 / 2",
-          ...(waitingFor ? { waitingFor, waitingSince: hoursFromNow(-2) } : {}),
-          log: [{ at: hoursFromNow(-6), text: "已启动目标跟进" }],
-        }),
-        hoursFromNow(8),
-      ],
-    );
+    await insertGoal(t, {
+      id, teamId: team.id, userId: ada.userId, chatId, title, capMicros: 500 * CREDIT, next: hoursFromNow(8), created: hoursFromNow(-24), updated: new Date(),
+      board: {
+        doneWhen: title,
+        plan: [{ step: "推进中", done: false }],
+        progress: "进行中 1 / 2",
+        ...(waitingFor ? { waitingFor, waitingSince: hoursFromNow(-2) } : {}),
+        log: [{ at: hoursFromNow(-6), text: "已启动目标跟进" }],
+      },
+    });
     return { id, conv };
   }
 
@@ -797,34 +782,24 @@ test("unified goals side chat narrow (<1100px): title-to-detail, Esc stack, Tab/
     'INSERT INTO chat (id,"organizationId",platform,"channelId","chatType","threadRootId") VALUES ($1,$2,$3,$4,$5,$6)',
     [doneChatId, team.id, "web", `web:${memberId}:${doneConv}`, "p2p", memberId],
   );
-  await t.query(
-    `INSERT INTO reminder (id,"organizationId","createdByUserId","chatId",title,instruction,"capMicros",board,status,"nextRunAt",visibility,
-      kind,"localStart","contextMode","timeZone","createdAt","updatedAt")
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'completed',null,'personal','once',date_trunc('minute',now()),'conversation','Asia/Shanghai',now()-interval '24 hour',now()-interval '1 hour')`,
-    [
-      doneGoalId,
-      team.id,
-      ada.userId,
-      doneChatId,
-      "华东门店核查汇总",
-      "核查华东重点门店签约情况",
-      500 * CREDIT,
-      JSON.stringify({
-        doneWhen: "汇总华东重点门店状态",
-        plan: [
-          { step: "拉取门店名单", done: true },
-          { step: "汇总签约状态", done: true },
-        ],
-        progress: "已完成 2 / 2",
-        result: tableResult,
-        log: [
-          { at: hoursFromNow(-10), text: "开始汇总华东门店核查清单" },
-          { at: hoursFromNow(-5), text: "核对了两家重点门店的签约进度" },
-          { at: hoursFromNow(-1), text: tableResult },
-        ],
-      }),
-    ],
-  );
+  await insertGoal(t, {
+    id: doneGoalId, teamId: team.id, userId: ada.userId, chatId: doneChatId, title: "华东门店核查汇总", instruction: "核查华东重点门店签约情况",
+    capMicros: 500 * CREDIT, status: "completed", created: hoursFromNow(-24), updated: hoursFromNow(-1),
+    board: {
+      doneWhen: "汇总华东重点门店状态",
+      plan: [
+        { step: "拉取门店名单", done: true },
+        { step: "汇总签约状态", done: true },
+      ],
+      progress: "已完成 2 / 2",
+      result: tableResult,
+      log: [
+        { at: hoursFromNow(-10), text: "开始汇总华东门店核查清单" },
+        { at: hoursFromNow(-5), text: "核对了两家重点门店的签约进度" },
+        { at: hoursFromNow(-1), text: tableResult },
+      ],
+    },
+  });
 
   const conversations = new Map([
     [

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { after, test, type TestContext } from "node:test";
-import { db, ensureChat, tables, webConversationThreadId, webThreadId } from "@waka/db";
+import { db, ensureChat, startGoal, tables, webConversationThreadId, webThreadId } from "@waka/db";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 
@@ -25,6 +25,7 @@ import { readWakaSlackPost } from "./slack-thread-cache";
 import { slackWebhookContext } from "./slack-webhook";
 import { memberAuth } from "./whatsapp-auth";
 import { sandboxSpace } from "./workspace";
+import { teamsDestination } from "./teams-scheduled";
 
 const requireEve = createRequire(createRequire(import.meta.url).resolve("eve/tools"));
 const { dynamicEvaluate } = requireEve("#dynamic/definition.js");
@@ -925,28 +926,27 @@ test("web chat and web goal wakes expose built-in Slack list, history and post t
 
   // 3. Web goal wakes (timer or slack_channel event trigger) backed by a real active goal.
   const goalChat = await ensureChat({ organizationId: orgId, platform: "web", channelId: thread, threadRootId: memberId, chatType: "p2p" });
-  const [goalRow] = await db.insert(tables.reminder).values({
-    organizationId: orgId, createdByUserId: userId, chatId: goalChat.id, title: "Slack triage", instruction: "Watch #private-a and reply.",
-    kind: "once", localStart: new Date(), timeZone: "UTC", status: "active", visibility: "personal", contextMode: "conversation", capMicros: BigInt(1_000_000),
-  }).returning();
+  const goalRow = await startGoal({ app: "web", organizationId: orgId, userId, memberId, threadId: thread },
+    { title: "Slack triage", instruction: "Watch #private-a and reply.", plan: ["Watch"], capMicros: BigInt(1_000_000) });
+  const [task] = await db.select({ id: tables.reminder.id }).from(tables.reminder).where(eq(tables.reminder.goalId, goalRow.id));
   const turnId = randomUUID(), segmentId = randomUUID();
   await db.insert(tables.message).values([
     { id: turnId, organizationId: orgId, chatId: goalChat.id, role: "user", parts: [], turnId, createdByUserId: userId },
     { id: segmentId, organizationId: orgId, chatId: goalChat.id, role: "assistant", parts: [], turnId, status: "unknown" },
   ]);
   const [occRow] = await db.insert(tables.reminderOccurrence).values({
-    reminderId: goalRow!.id, scheduledAt: new Date(), status: "executed", messageId: turnId,
+    reminderId: task!.id, scheduledAt: new Date(), status: "executed", messageId: turnId,
   }).returning();
   const occ = occRow!.id;
   const baseGoalAttrs = {
-    goalId: goalRow!.id, threadId: thread, scheduledContextMode: "conversation",
+    goalId: goalRow.id, threadId: thread, scheduledContextMode: "conversation",
     scheduledSegmentId: segmentId, scheduledOccurrenceId: occ, scheduledTurnId: turnId, scheduledChatId: goalChat.id,
   };
   const prefix = goalWakeIssuerPrefix({ orgId, memberId, webThreadId: thread })!;
-  const goalCtx = makeWebCtx({ ...baseGoalAttrs, goalReportsPrivately: "true" }, prefix + occ);
+  const goalCtx = makeWebCtx(baseGoalAttrs, prefix + occ);
   const goalTools = await evalTools(goalCtx);
   assert.deepEqual(Object.keys(goalTools).sort(), ["list_slack_channels", "post_to_slack_channel", "read_slack_channel_file", "read_slack_channel_history"]);
-  const eventGoalCtx = makeWebCtx({ ...baseGoalAttrs, goalReportsPrivately: "true", eventRunId: randomUUID() }, prefix + occ);
+  const eventGoalCtx = makeWebCtx({ ...baseGoalAttrs, eventRunId: randomUUID() }, prefix + occ);
   const eventGoalTools = await evalTools(eventGoalCtx);
   assert.deepEqual(Object.keys(eventGoalTools).sort(), ["list_slack_channels", "post_to_slack_channel", "read_slack_channel_file", "read_slack_channel_history"]);
   const goalListed = await eventGoalTools.list_slack_channels.execute({}, eventGoalCtx) as { channels: { name: string }[] };
@@ -958,8 +958,11 @@ test("web chat and web goal wakes expose built-in Slack list, history and post t
   assert.equal(goalReply.ok, true);
   assert.equal(goalReply.status, "posted");
 
-  // 3b. A web goal without goalReportsPrivately (e.g. reporting to a Teams room) isolates private/shared Slack channels
+  // 3b. A web goal that reports to a Teams channel isolates private/shared Slack channels
   // without changing its global workspace sandboxSpace from "user".
+  const postTo = teamsDestination({ teamsConnectionId: "connection", teamsTenantId: "tenant", teamsUserId: "user", teamsAadObjectId: "directory",
+    teamsConversationType: "channel", teamsConversationId: "channel", teamsReplyToId: "root" })!.channelId;
+  await db.update(tables.goal).set({ postTo }).where(eq(tables.goal.id, goalRow.id));
   const nonPrivateGoalCtx = makeWebCtx(baseGoalAttrs, prefix + occ);
   assert.equal((await sandboxSpace(nonPrivateGoalCtx.session.auth)).kind, "user");
   const nonPrivateTools = await evalTools(nonPrivateGoalCtx);
@@ -968,9 +971,9 @@ test("web chat and web goal wakes expose built-in Slack list, history and post t
   assert.ok(!nonPrivateListed.channels.some(c => c.name === "private-a" || c.name === "partners"));
   assert.equal((await nonPrivateTools.read_slack_channel_history.execute({ channel: "CPRIVATE" }, nonPrivateGoalCtx)).error, "private_channel_isolation");
 
-  // 3c. Pausing the goal mid-wake blocks listing, reading and posting immediately.
+  // 3c. A check finishes after its owner pauses the goal. Lost access blocks listing, reading and posting immediately.
   const postsBeforePause = f.all("chat.postMessage").length;
-  await db.update(tables.reminder).set({ status: "paused" }).where(eq(tables.reminder.id, goalRow!.id));
+  await db.update(tables.goal).set({ status: "paused", pausedFor: "access" }).where(eq(tables.goal.id, goalRow.id));
   await assert.rejects(eventGoalTools.list_slack_channels.execute({}, eventGoalCtx), /no longer active/);
   assert.equal((await eventGoalTools.read_slack_channel_history.execute({ channel: "#sales" }, eventGoalCtx)).error, "not_allowed");
   assert.equal((await eventGoalTools.post_to_slack_channel.execute({ channel: "CPRIVATE", threadTs, text: "Should not send" }, eventGoalCtx)).error, "not_allowed");
